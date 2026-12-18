@@ -1,0 +1,26 @@
+# example script
+jitter 4
+
+tap 540 1200
+wait 300..700
+
+swipe 300 1500 300 500 400
+
+# curved swipe, bends 40% to the left
+arc 300 1500 700 500 bend 40 600
+
+# quadratic bezier: start, control point, end, duration
+bezier 300 1500 900 1000 300 500 700
+
+# free stroke through points
+path 800
+  300 1500
+  520 1200
+  250 900
+  400 500
+end
+
+repeat 10
+  tap 100 200
+  wait 300
+end
