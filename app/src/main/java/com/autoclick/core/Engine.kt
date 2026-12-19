@@ -97,7 +97,10 @@ class Engine(
         when (c) {
             is Command.Tap -> {
                 val (dx, dy) = offset()
-                injector.tap(r(c.x, c.line) + dx, r(c.y, c.line) + dy)
+                val x = r(c.x, c.line) + dx
+                val y = r(c.y, c.line) + dy
+                val ms = c.durationMs
+                if (ms == null) injector.tap(x, y) else injector.hold(x, y, dur(ms, c.line))
             }
 
             is Command.Hold -> {

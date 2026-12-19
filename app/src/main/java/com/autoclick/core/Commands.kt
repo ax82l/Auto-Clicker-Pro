@@ -47,7 +47,13 @@ sealed class Condition {
 sealed class Command {
     abstract val line: Int
 
-    data class Tap(override val line: Int, val x: Num, val y: Num) : Command()
+    /** durationMs == null means a normal quick tap; otherwise the finger stays down that long. */
+    data class Tap(
+        override val line: Int,
+        val x: Num,
+        val y: Num,
+        val durationMs: Num? = null
+    ) : Command()
 
     data class Hold(override val line: Int, val x: Num, val y: Num, val durationMs: Num) : Command()
 

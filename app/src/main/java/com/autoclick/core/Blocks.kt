@@ -37,7 +37,10 @@ enum class BlockKind(
     val lineHint: String = "",
     val defaultLines: List<String> = emptyList()
 ) {
-    TAP("Tap", Category.TOUCH, "tap {} {}", "tap at x {} y {}", listOf("540", "1200")),
+    TAP(
+        "Tap", Category.TOUCH, "tap {} {} {}",
+        "tap at x {} y {} hold {} ms", listOf("540", "1200", "")
+    ),
     HOLD("Hold", Category.TOUCH, "hold {} {} {}", "hold at x {} y {} for {} ms", listOf("540", "1200", "800")),
     SWIPE(
         "Swipe", Category.TOUCH, "swipe {} {} {} {} {}",
@@ -67,6 +70,11 @@ enum class BlockKind(
     REPEAT("Repeat", Category.CONTROL, "repeat {}", "repeat {} times", listOf("10"), Shape.C),
     WHILE("While", Category.CONTROL, "while {}", "while {}", listOf("\$n < 5"), Shape.C),
     IF("If / else", Category.CONTROL, "if {}", "if {}", listOf("\$n == 1"), Shape.IF),
+    IFPIXEL(
+        "If pixel color", Category.CONTROL, "if pixel {} {} {} tol {}",
+        "if pixel at x {} y {} is color {} (±{})",
+        listOf("540", "1200", "#FF0000", "10"), Shape.IF
+    ),
     STOP("Stop", Category.CONTROL, "stop", "stop script", emptyList()),
 
     SET("Set", Category.VARS, "set {} {}", "set {} to {}", listOf("n", "0")),
@@ -111,7 +119,7 @@ object BlockCodec {
         fun write(list: List<BlockNode>, depth: Int) {
             for (n in list) {
                 lineOf[n] = line + 1
-                val header = n.kind.format(n.fields)
+                val header = n.kind.format(n.fields).trimEnd()
                 when (n.kind.shape) {
                     Shape.STACK -> emit(depth, header)
                     Shape.LINES -> {
@@ -157,7 +165,7 @@ object BlockCodec {
     }
 
     private fun node(c: Command): BlockNode = when (c) {
-        is Command.Tap -> make(BlockKind.TAP, c.x, c.y)
+        is Command.Tap -> make(BlockKind.TAP, c.x, c.y, c.durationMs ?: "")
         is Command.Hold -> make(BlockKind.HOLD, c.x, c.y, c.durationMs)
         is Command.Swipe -> make(BlockKind.SWIPE, c.x1, c.y1, c.x2, c.y2, c.durationMs)
         is Command.Arc -> make(BlockKind.ARC, c.x1, c.y1, c.x2, c.y2, c.bend, c.durationMs)
@@ -184,11 +192,16 @@ object BlockCodec {
         }
         is Command.While ->
             make(BlockKind.WHILE, condText(c.cond)).also { it.children.addAll(c.body.map { b -> node(b) }) }
-        is Command.If ->
-            make(BlockKind.IF, condText(c.cond)).also {
+        is Command.If -> {
+            val p = c.cond as? Condition.Pixel
+            val block =
+                if (p != null) make(BlockKind.IFPIXEL, p.x, p.y, "#%06X".format(p.rgb), p.tolerance)
+                else make(BlockKind.IF, condText(c.cond))
+            block.also {
                 it.children.addAll(c.thenBody.map { b -> node(b) })
                 it.elseChildren.addAll(c.elseBody.map { b -> node(b) })
             }
+        }
         is Command.Stop -> make(BlockKind.STOP)
     }
 

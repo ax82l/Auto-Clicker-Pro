@@ -212,8 +212,14 @@ object Parser {
 
         fun commandLine(parent: Block, t: List<String>, n: Int) {
             when (t[0].lowercase()) {
-                "tap" -> numArgs(t, 2, n, "tap x y")?.let {
-                    emit(parent, Command.Tap(n, it[0], it[1]))
+                "tap" -> {
+                    if (t.size != 3 && t.size != 4) {
+                        err(n, "usage: tap x y [ms]")
+                        return
+                    }
+                    val v = nums(t.drop(1), n) ?: return
+                    if (v.size == 3 && !positive(v[2], n)) return
+                    emit(parent, Command.Tap(n, v[0], v[1], v.getOrNull(2)))
                 }
 
                 "hold" -> numArgs(t, 3, n, "hold x y ms")?.let {
