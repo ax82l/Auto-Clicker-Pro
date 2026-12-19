@@ -15,6 +15,20 @@ class ScriptStore(context: Context) {
             prefs.edit().putString("current", value).apply()
         }
 
+    /** "blocks" or "text". */
+    var mode: String
+        get() = prefs.getString("mode", "blocks") ?: "blocks"
+        set(value) {
+            prefs.edit().putString("mode", value).apply()
+        }
+
+    /** true = always use the slower `input` command instead of raw touch events. */
+    var compatMode: Boolean
+        get() = prefs.getBoolean("compat", false)
+        set(value) {
+            prefs.edit().putBoolean("compat", value).apply()
+        }
+
     fun names(): List<String> =
         dir.listFiles()
             ?.filter { it.isFile && it.extension == "acs" }
