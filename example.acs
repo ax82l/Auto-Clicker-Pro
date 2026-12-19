@@ -1,15 +1,16 @@
-# example script
+# Example script: counter, random wait, curved gestures, conditions
 jitter 4
+set n 0
 
-tap 540 1200
-wait 300..700
+repeat 5
+  tap 540 1200
+  add n 1
+  wait 300..700
+end
 
+# straight and curved swipes
 swipe 300 1500 300 500 400
-
-# curved swipe, bends 40% to the left
 arc 300 1500 700 500 bend 40 600
-
-# quadratic bezier: start, control point, end, duration
 bezier 300 1500 900 1000 300 500 700
 
 # free stroke through points
@@ -20,7 +21,19 @@ path 800
   400 500
 end
 
-repeat 10
-  tap 100 200
-  wait 300
+# two fingers at once (raw touch mode only)
+multi 500
+  finger 300 1000 300 600
+  finger 700 1000 700 1400
+end
+
+# react to the screen (needs root)
+if pixel 540 1200 #FF0000 tol 10
+  tap 540 1200
+else
+  wait 200
+end
+
+if $n >= 5
+  stop
 end
