@@ -15,31 +15,56 @@ private class FakeInjector : TouchInjector {
     val calls: MutableList<String> = Collections.synchronizedList(mutableListOf<String>())
     override val minStepMs: Int = 40
 
-    override suspend fun tap(x: Int, y: Int) { calls.add("tap $x $y") }
-    override suspend fun hold(x: Int, y: Int, durationMs: Int) { calls.add("hold $x $y $durationMs") }
+    override suspend fun tap(x: Int, y: Int) {
+        calls.add("tap $x $y")
+    }
+
+    override suspend fun hold(x: Int, y: Int, durationMs: Int) {
+        calls.add("hold $x $y $durationMs")
+    }
+
     override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int) {
         calls.add("swipe $x1 $y1 $x2 $y2 $durationMs")
     }
+
     override suspend fun stroke(points: List<Point>, durationMs: Int) {
         calls.add("stroke ${points.size}")
     }
+
     override fun close() {}
+}
+
+private class FakePixels(var color: Int) : PixelReader {
+    override suspend fun colorAt(x: Int, y: Int): Int = color
 }
 
 class EngineTest {
 
-    private class Run(script: String, val injector: FakeInjector = FakeInjector()) {
+    private class Run(
+        script: String,
+        val injector: FakeInjector = FakeInjector(),
+        pixels: PixelReader? = null
+    ) {
         val latch = CountDownLatch(1)
+
         @Volatile var completed: Boolean? = null
-        val errors: MutableList<Pair<Int, String>> = Collections.synchronizedList(mutableListOf<Pair<Int, String>>())
+        val errors: MutableList<Pair<Int, String>> =
+            Collections.synchronizedList(mutableListOf<Pair<Int, String>>())
         val scope = CoroutineScope(Dispatchers.Default)
-        val engine = Engine(injector, object : EngineListener {
-            override fun onError(line: Int, message: String) { errors.add(line to message) }
-            override fun onFinished(completed: Boolean) {
-                this@Run.completed = completed
-                latch.countDown()
-            }
-        })
+        val engine = Engine(
+            injector,
+            object : EngineListener {
+                override fun onError(line: Int, message: String) {
+                    errors.add(line to message)
+                }
+
+                override fun onFinished(completed: Boolean) {
+                    this@Run.completed = completed
+                    latch.countDown()
+                }
+            },
+            pixels
+        )
         val commands = Parser.parse(script).commands
 
         fun start() = engine.start(scope, commands)
@@ -83,11 +108,80 @@ class EngineTest {
     @Test
     fun injectorFailureIsReportedWithItsLine() {
         val run = Run("tap 1 2\nmulti 300\n  finger 1 2 3 4\nend")
-        // multi() is not implemented by the fake, like the phase 1 injector
+        // multi() is not implemented by the fake, like the compatibility injector
         run.start()
         assertTrue(run.await())
         assertEquals(false, run.completed)
         assertEquals(2, run.errors.first().first)
+        run.close()
+    }
+
+    @Test
+    fun variablesCountAndBranch() {
+        val run = Run(
+            "set n 0\nrepeat 3\n  add n 2\nend\n" +
+                "if \$n == 6\n  tap 1 1\nelse\n  tap 2 2\nend"
+        )
+        run.start()
+        assertTrue(run.await())
+        assertEquals(true, run.completed)
+        assertEquals(listOf("tap 1 1"), run.injector.calls.toList())
+        run.close()
+    }
+
+    @Test
+    fun variablesCanBeUsedAsCoordinates() {
+        val run = Run("set i 0\nwhile \$i < 3\n  tap \$i 5\n  add i 1\nend")
+        run.start()
+        assertTrue(run.await())
+        assertEquals(true, run.completed)
+        assertEquals(listOf("tap 0 5", "tap 1 5", "tap 2 5"), run.injector.calls.toList())
+        run.close()
+    }
+
+    @Test
+    fun stopEndsTheScriptNormally() {
+        val run = Run("tap 1 1\nstop\ntap 2 2")
+        run.start()
+        assertTrue(run.await())
+        assertEquals(true, run.completed)
+        assertEquals(listOf("tap 1 1"), run.injector.calls.toList())
+        run.close()
+    }
+
+    @Test
+    fun unsetVariableIsReportedWithItsLine() {
+        val run = Run("tap 1 1\ntap \$x 1")
+        run.start()
+        assertTrue(run.await())
+        assertEquals(false, run.completed)
+        assertEquals(2, run.errors.first().first)
+        run.close()
+    }
+
+    @Test
+    fun pixelConditionUsesTheReader() {
+        val run = Run(
+            "if pixel 5 5 #FF0000\n  tap 1 1\nend\n" +
+                "if not pixel 5 5 #00FF00 tol 10\n  tap 2 2\nend\n" +
+                "if pixel 5 5 #FE0101 tol 2\n  tap 3 3\nend\n" +
+                "if pixel 5 5 #0000FF\n  tap 4 4\nend",
+            pixels = FakePixels(0xFF0000)
+        )
+        run.start()
+        assertTrue(run.await())
+        assertEquals(true, run.completed)
+        assertEquals(listOf("tap 1 1", "tap 2 2", "tap 3 3"), run.injector.calls.toList())
+        run.close()
+    }
+
+    @Test
+    fun pixelConditionWithoutReaderIsAnError() {
+        val run = Run("if pixel 5 5 #FF0000\n  tap 1 1\nend")
+        run.start()
+        assertTrue(run.await())
+        assertEquals(false, run.completed)
+        assertEquals(1, run.errors.first().first)
         run.close()
     }
 }
