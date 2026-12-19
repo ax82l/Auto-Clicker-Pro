@@ -1,80 +1,67 @@
 package com.autoclick.app
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.Spannable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.text.style.BackgroundColorSpan
-import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.autoclick.core.BlockCodec
 import com.autoclick.core.BlockNode
 import com.autoclick.core.Command
-import com.autoclick.core.Engine
-import com.autoclick.core.EngineListener
 import com.autoclick.core.ParseResult
 import com.autoclick.core.Parser
-import com.autoclick.core.RawTouchInjector
-import com.autoclick.core.ScreenInfo
-import com.autoclick.core.ShellPixelReader
-import com.autoclick.core.ShellTouchInjector
-import com.autoclick.core.TouchInjector
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 /**
- * Main screen: Scratch-style blocks or plain text (same script, switch any time),
- * live validation, run log with variable values.
- * Until the floating panel exists, Run starts after a short countdown so you
- * can switch to the target app while the script is running.
+ * Main screen. The top bar is as small as possible so the block workspace gets the space:
+ *   [⋮ menu] [+ blocks]            script name            [Blocks | Text]
+ * The workspace can be panned and pinch-zoomed. The bottom bar has Run, the status line,
+ * variable values and a Log toggle.
  */
 class MainActivity : Activity() {
 
     private enum class Mode { BLOCKS, TEXT }
 
     private lateinit var store: ScriptStore
-    private lateinit var nameInput: EditText
-    private lateinit var editor: EditText
-    private lateinit var blocks: BlockEditorView
-    private lateinit var statusView: TextView
-    private lateinit var varsView: TextView
-    private lateinit var logView: TextView
-    private lateinit var logScroll: ScrollView
-    private lateinit var runBtn: Button
+    private lateinit var menuBtn: Button
+    private lateinit var nameLabel: TextView
     private lateinit var blocksBtn: Button
     private lateinit var textBtn: Button
-    private lateinit var touchBtn: Button
+    private lateinit var blocks: BlockEditorView
+    private lateinit var editor: EditText
+    private lateinit var logScroll: ScrollView
+    private lateinit var logView: TextView
+    private lateinit var runBtn: Button
+    private lateinit var statusView: TextView
+    private lateinit var varsView: TextView
 
     private var mode = Mode.BLOCKS
+    private var scriptName = ""
+    private var startedHere = false
     private val ui = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val pixels = ShellPixelReader()
-
-    @Volatile private var injector: TouchInjector? = null
-    @Volatile private var engine: Engine? = null
-    private var countdownJob: Job? = null
-    private var running = false
 
     private val errorSpans = mutableListOf<Any>()
     private var runSpan: Any? = null
@@ -82,6 +69,30 @@ class MainActivity : Activity() {
     private val varValues = LinkedHashMap<String, Int>()
     private val logLines = ArrayDeque<String>()
     private val validateTask = Runnable { validateNow() }
+
+    private val runnerListener = object : ScriptRunner.Listener {
+        override fun onLog(msg: String) {
+            ui.post { appendLog(msg) }
+        }
+
+        override fun onState(running: Boolean) {
+            ui.post { setRunningUi(running) }
+        }
+
+        override fun onLine(line: Int, command: Command) {
+            if (!startedHere) return
+            ui.post {
+                if (mode == Mode.BLOCKS) blocks.showRunning(nodeAtLine[line]) else highlight(line)
+            }
+        }
+
+        override fun onVariable(name: String, value: Int) {
+            ui.post {
+                varValues[name] = value
+                showVars()
+            }
+        }
+    }
 
     // ------------------------------------------------------------------
     // lifecycle
@@ -92,24 +103,26 @@ class MainActivity : Activity() {
         store = ScriptStore(this)
         mode = if (store.mode == "text") Mode.TEXT else Mode.BLOCKS
         buildUi()
+        ScriptRunner.addListener(runnerListener)
 
         val current = store.currentName
         val saved = if (current.isNotEmpty()) store.read(current) else null
-        nameInput.setText(if (saved != null) current else "example")
+        scriptName = if (saved != null) current else "example"
+        updateNameLabel()
         loadScript(saved ?: STARTER)
+        setRunningUi(ScriptRunner.running)
     }
 
     override fun onPause() {
         super.onPause()
-        saveCurrent()
+        // The floating panel runs the saved copy, so keep it up to date.
+        if (!ScriptRunner.running) saveCurrent()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        ScriptRunner.removeListener(runnerListener)
         ui.removeCallbacksAndMessages(null)
-        engine?.stop()
-        scope.cancel()
-        injector?.close()
     }
 
     // ------------------------------------------------------------------
@@ -119,35 +132,39 @@ class MainActivity : Activity() {
     private fun buildUi() {
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
-        root.setPadding(dp(12), dp(12), dp(12), dp(12))
+        root.setPadding(dp(4), dp(2), dp(4), dp(2))
 
-        val topRow = LinearLayout(this)
-        topRow.addView(button("New") { newScript() }, weighted())
-        topRow.addView(button("Save") { toast("Saved: " + saveCurrent()) }, weighted())
-        topRow.addView(button("Open") { openDialog() }, weighted())
-        topRow.addView(button("Delete") { deleteCurrent() }, weighted())
-        root.addView(topRow)
+        // ---- top bar: as small as possible ----
+        val top = LinearLayout(this)
+        top.orientation = LinearLayout.HORIZONTAL
+        top.gravity = Gravity.CENTER_VERTICAL
 
-        nameInput = EditText(this)
-        nameInput.hint = "Script name"
-        nameInput.setSingleLine(true)
-        root.addView(nameInput)
+        menuBtn = chip("⋮", 18f) {}
+        menuBtn.setOnClickListener { showMenu(menuBtn) }
+        val addBtn = chip("+", 18f) { onAddPressed() }
+        top.addView(menuBtn)
+        top.addView(addBtn)
 
-        val modeRow = LinearLayout(this)
-        blocksBtn = button("Blocks") { switchMode(Mode.BLOCKS) }
-        textBtn = button("Text") { switchMode(Mode.TEXT) }
-        touchBtn = button("") { toggleTouchMode() }
-        modeRow.addView(blocksBtn, weighted())
-        modeRow.addView(textBtn, weighted())
-        modeRow.addView(touchBtn, weighted())
-        root.addView(modeRow)
-        updateTouchButton()
+        nameLabel = TextView(this)
+        nameLabel.textSize = 13f
+        nameLabel.gravity = Gravity.CENTER
+        nameLabel.setSingleLine(true)
+        nameLabel.ellipsize = TextUtils.TruncateAt.END
+        top.addView(nameLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
+        blocksBtn = chip("Blocks", 12f) { switchMode(Mode.BLOCKS) }
+        textBtn = chip("Text", 12f) { switchMode(Mode.TEXT) }
+        top.addView(blocksBtn)
+        top.addView(textBtn)
+        root.addView(top)
+
+        // ---- content: blocks or text, takes all remaining space ----
         blocks = BlockEditorView(this)
         blocks.onChanged = {
             ui.removeCallbacks(validateTask)
             ui.postDelayed(validateTask, 300)
         }
+        blocks.onPreview = { p -> GesturePreviewDialog.show(this, p) }
         root.addView(blocks, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         editor = EditText(this)
@@ -167,49 +184,115 @@ class MainActivity : Activity() {
         })
         root.addView(editor, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        statusView = TextView(this)
-        statusView.textSize = 13f
-        statusView.setPadding(0, dp(6), 0, dp(2))
-        root.addView(statusView)
-
-        varsView = TextView(this)
-        varsView.textSize = 12f
-        varsView.typeface = Typeface.MONOSPACE
-        varsView.setPadding(0, 0, 0, dp(4))
-        root.addView(varsView)
-
-        runBtn = button("") { toggleRun() }
-        root.addView(runBtn)
-
+        // ---- log (hidden until you ask for it) ----
         logView = TextView(this)
         logView.typeface = Typeface.MONOSPACE
-        logView.textSize = 12f
+        logView.textSize = 11f
         logScroll = ScrollView(this)
         logScroll.addView(logView)
+        logScroll.visibility = View.GONE
         root.addView(
             logScroll,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(120))
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(130))
         )
+
+        // ---- bottom bar ----
+        val bottom = LinearLayout(this)
+        bottom.orientation = LinearLayout.HORIZONTAL
+        bottom.gravity = Gravity.CENTER_VERTICAL
+        runBtn = chip("▶ Run", 14f) { toggleRun() }
+        bottom.addView(runBtn)
+
+        val info = LinearLayout(this)
+        info.orientation = LinearLayout.VERTICAL
+        info.setPadding(dp(8), 0, dp(8), 0)
+        statusView = TextView(this)
+        statusView.textSize = 12f
+        statusView.setSingleLine(true)
+        statusView.ellipsize = TextUtils.TruncateAt.END
+        varsView = TextView(this)
+        varsView.textSize = 11f
+        varsView.typeface = Typeface.MONOSPACE
+        varsView.setSingleLine(true)
+        varsView.ellipsize = TextUtils.TruncateAt.END
+        info.addView(statusView)
+        info.addView(varsView)
+        bottom.addView(info, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        bottom.addView(chip("Log", 12f) {
+            logScroll.visibility = if (logScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        })
+        root.addView(bottom)
 
         setContentView(root)
         showVars()
-        setRunningUi(false)
     }
 
-    private fun button(label: String, onClick: () -> Unit): Button {
+    /** A small flat button, so the bars stay slim. */
+    private fun chip(label: String, size: Float, onClick: () -> Unit): Button {
         val b = Button(this)
         b.text = label
         b.isAllCaps = false
+        b.textSize = size
+        b.minWidth = 0
+        b.minHeight = 0
+        b.minimumWidth = 0
+        b.minimumHeight = 0
+        b.setPadding(dp(10), dp(6), dp(10), dp(6))
         b.setOnClickListener { onClick() }
         return b
     }
 
-    private fun weighted() =
-        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+    private fun busy(): Boolean {
+        if (ScriptRunner.running) {
+            toast("Stop the script first")
+            return true
+        }
+        return false
+    }
+
+    // ------------------------------------------------------------------
+    // top bar actions
+    // ------------------------------------------------------------------
+
+    private fun onAddPressed() {
+        if (busy()) return
+        if (mode == Mode.BLOCKS) blocks.togglePalette() else toast("Switch to Blocks to add blocks")
+    }
+
+    private fun showMenu(anchor: View) {
+        val p = PopupMenu(this, anchor)
+        p.menu.add(0, 1, 0, "New")
+        p.menu.add(0, 2, 1, "Save")
+        p.menu.add(0, 3, 2, "Open…")
+        p.menu.add(0, 4, 3, "Rename…")
+        p.menu.add(0, 5, 4, "Delete")
+        p.menu.add(
+            0, 6, 5,
+            if (OverlayService.running) "Floating panel: turn off" else "Floating panel: turn on"
+        )
+        p.menu.add(
+            0, 7, 6,
+            if (store.compatMode) "Touch mode: Compat (switch to Auto)" else "Touch mode: Auto (switch to Compat)"
+        )
+        p.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> newScript()
+                2 -> toast("Saved: " + saveCurrent())
+                3 -> openDialog()
+                4 -> renameDialog()
+                5 -> deleteCurrent()
+                6 -> toggleOverlay()
+                7 -> toggleTouchMode()
+            }
+            true
+        }
+        p.show()
+    }
 
     // ------------------------------------------------------------------
     // modes: blocks <-> text
@@ -237,7 +320,7 @@ class MainActivity : Activity() {
     }
 
     private fun switchMode(target: Mode) {
-        if (target == mode || running) return
+        if (target == mode || busy()) return
         if (target == Mode.BLOCKS) {
             if (!fillBlocks(editor.text.toString())) return
         } else {
@@ -251,51 +334,99 @@ class MainActivity : Activity() {
         val b = mode == Mode.BLOCKS
         blocks.visibility = if (b) View.VISIBLE else View.GONE
         editor.visibility = if (b) View.GONE else View.VISIBLE
-        blocksBtn.alpha = if (b) 1f else 0.5f
-        textBtn.alpha = if (b) 0.5f else 1f
+        blocksBtn.alpha = if (b) 1f else 0.45f
+        textBtn.alpha = if (b) 0.45f else 1f
         store.mode = if (b) "blocks" else "text"
         validateNow()
     }
 
     private fun toggleTouchMode() {
-        if (running) return
+        if (busy()) return
         store.compatMode = !store.compatMode
-        injector?.close()
-        injector = null
-        updateTouchButton()
-    }
-
-    private fun updateTouchButton() {
-        touchBtn.text = if (store.compatMode) "Touch: Compat" else "Touch: Auto"
+        ScriptRunner.resetInjector()
+        toast(if (store.compatMode) "Touch mode: Compat" else "Touch mode: Auto")
     }
 
     // ------------------------------------------------------------------
-    // scripts: new / save / open / delete
+    // floating panel
     // ------------------------------------------------------------------
+
+    private fun toggleOverlay() {
+        if (OverlayService.running) {
+            stopService(Intent(this, OverlayService::class.java))
+            toast("Floating panel off")
+            return
+        }
+        if (Settings.canDrawOverlays(this)) {
+            startOverlay()
+            return
+        }
+        // With root the permission can be granted directly; otherwise open the settings page.
+        toast("Requesting overlay permission…")
+        Thread {
+            try {
+                ProcessBuilder("su", "-c", "appops set $packageName SYSTEM_ALERT_WINDOW allow")
+                    .redirectErrorStream(true)
+                    .start()
+                    .waitFor()
+            } catch (e: Exception) {
+                // no root: fall through to the settings page
+            }
+            runOnUiThread {
+                if (Settings.canDrawOverlays(this)) {
+                    startOverlay()
+                } else {
+                    toast("Allow \"Display over other apps\", then turn the panel on again")
+                    startActivity(
+                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                    )
+                }
+            }
+        }.start()
+    }
+
+    private fun startOverlay() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+        startForegroundService(Intent(this, OverlayService::class.java))
+        moveTaskToBack(true)
+    }
+
+    // ------------------------------------------------------------------
+    // scripts: new / save / open / rename / delete
+    // ------------------------------------------------------------------
+
+    private fun updateNameLabel() {
+        nameLabel.text = scriptName.ifBlank { "untitled" }
+    }
 
     private fun saveCurrent(): String {
-        val raw = nameInput.text.toString()
         val text = scriptText()
-        if (raw.isBlank() && text.isBlank()) return ""
-        val name = store.clean(raw.ifBlank { "untitled" })
+        if (scriptName.isBlank() && text.isBlank()) return ""
+        val name = store.clean(scriptName.ifBlank { "untitled" })
         store.write(name, text)
         store.currentName = name
-        if (raw != name) nameInput.setText(name)
+        scriptName = name
+        updateNameLabel()
         return name
     }
 
     private fun newScript() {
-        if (running) return
+        if (busy()) return
         saveCurrent()
         store.currentName = ""
-        nameInput.setText("")
+        scriptName = ""
+        updateNameLabel()
         editor.setText("")
         blocks.setModel(emptyList())
         validateNow()
     }
 
     private fun openDialog() {
-        if (running) return
+        if (busy()) return
         val names = store.names()
         if (names.isEmpty()) {
             toast("No saved scripts yet")
@@ -305,23 +436,44 @@ class MainActivity : Activity() {
             .setTitle("Open script")
             .setItems(names.toTypedArray()) { _, index ->
                 saveCurrent()
-                val name = names[index]
-                nameInput.setText(name)
-                store.currentName = name
-                loadScript(store.read(name) ?: "")
+                scriptName = names[index]
+                store.currentName = scriptName
+                updateNameLabel()
+                loadScript(store.read(scriptName) ?: "")
             }
             .show()
     }
 
+    private fun renameDialog() {
+        if (busy()) return
+        val input = EditText(this)
+        input.setText(scriptName)
+        input.setSelection(input.text.length)
+        input.setSingleLine(true)
+        AlertDialog.Builder(this)
+            .setTitle("Rename script")
+            .setView(input)
+            .setPositiveButton("OK") { _, _ ->
+                val old = scriptName
+                val newName = store.clean(input.text.toString().ifBlank { "untitled" })
+                scriptName = newName
+                saveCurrent()
+                if (old.isNotBlank() && store.clean(old) != newName) store.delete(old)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun deleteCurrent() {
-        if (running) return
-        val name = store.clean(nameInput.text.toString().ifBlank { "untitled" })
+        if (busy()) return
+        val name = store.clean(scriptName.ifBlank { "untitled" })
         AlertDialog.Builder(this)
             .setMessage("Delete script \"$name\"?")
             .setPositiveButton("Delete") { _, _ ->
                 store.delete(name)
                 store.currentName = ""
-                nameInput.setText("")
+                scriptName = ""
+                updateNameLabel()
                 editor.setText("")
                 blocks.setModel(emptyList())
                 validateNow()
@@ -354,15 +506,17 @@ class MainActivity : Activity() {
             markEditorErrors(result)
         }
 
-        if (result.ok) {
-            statusView.setTextColor(Color.parseColor("#00C853"))
-            statusView.text = "✔ Script OK (${countCommands(result.commands)} commands)"
-        } else {
-            val first = result.errors.first()
-            val where = if (mode == Mode.TEXT) "Line ${first.line}: " else ""
-            statusView.setTextColor(Color.parseColor("#FF5252"))
-            statusView.text = "✖ $where${first.message}" +
-                if (result.errors.size > 1) "  (+${result.errors.size - 1} more)" else ""
+        if (!ScriptRunner.running) {
+            if (result.ok) {
+                statusView.setTextColor(Color.parseColor("#00C853"))
+                statusView.text = "✔ Script OK (${countCommands(result.commands)} commands)"
+            } else {
+                val first = result.errors.first()
+                val where = if (mode == Mode.TEXT) "Line ${first.line}: " else ""
+                statusView.setTextColor(Color.parseColor("#FF5252"))
+                statusView.text = "✖ $where${first.message}" +
+                    if (result.errors.size > 1) "  (+${result.errors.size - 1} more)" else ""
+            }
         }
         return result
     }
@@ -417,51 +571,16 @@ class MainActivity : Activity() {
     }
 
     // ------------------------------------------------------------------
-    // running
+    // running (the engine itself lives in ScriptRunner)
     // ------------------------------------------------------------------
 
-    private val listener = object : EngineListener {
-        override fun onStarted() = log("▶ Started")
-
-        override fun onLine(line: Int, command: Command) {
-            ui.post {
-                if (mode == Mode.BLOCKS) blocks.showRunning(nodeAtLine[line]) else highlight(line)
-            }
-        }
-
-        override fun onLoopIteration(line: Int, iteration: Int, total: Int) {
-            log("↻ Line $line: loop $iteration" + if (total > 0) " / $total" else "")
-        }
-
-        override fun onVariable(name: String, value: Int) {
-            ui.post {
-                varValues[name] = value
-                showVars()
-            }
-        }
-
-        override fun onError(line: Int, message: String) {
-            log("✖ " + (if (line > 0) "Line $line: " else "") + message)
-            // A failed shell is useless; the next run opens a fresh one.
-            injector?.close()
-            injector = null
-        }
-
-        override fun onFinished(completed: Boolean) {
-            log(if (completed) "✔ Finished" else "■ Stopped")
-            ui.post {
-                running = false
-                setRunningUi(false)
-            }
-        }
-    }
-
     private fun toggleRun() {
-        if (running) {
-            stopAll()
+        if (ScriptRunner.running) {
+            ScriptRunner.stop()
             return
         }
         val rendered = if (mode == Mode.BLOCKS) BlockCodec.toScript(blocks.model) else null
+        val source = rendered?.text ?: editor.text.toString()
         val result = validateNow()
         if (!result.ok) {
             toast("Fix the errors first")
@@ -474,74 +593,21 @@ class MainActivity : Activity() {
         nodeAtLine = rendered?.lineOf?.entries?.associate { it.value to it.key } ?: emptyMap()
         varValues.clear()
         showVars()
-
-        running = true
-        setRunningUi(true)
-        countdownJob = scope.launch {
-            for (s in COUNTDOWN downTo 1) {
-                log("▶ Starting in $s… switch to the target app")
-                delay(1000)
-            }
-            val inj = try {
-                injector ?: createInjector().also { injector = it }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                log("✖ Could not start touch injection: ${e.message}")
-                ui.post {
-                    running = false
-                    setRunningUi(false)
-                }
-                return@launch
-            }
-            val eng = Engine(inj, listener, pixels)
-            engine = eng
-            eng.start(scope, result.commands)
-        }
-    }
-
-    private suspend fun createInjector(): TouchInjector {
-        if (!store.compatMode) {
-            val raw = RawTouchInjector.open(android.os.Process.is64Bit()) { screenInfo() }
-            if (raw != null) {
-                log("Touch: raw events (${raw.device.path})")
-                return raw
-            }
-            log("Raw touch unavailable, using compatibility mode")
-        }
-        log("Touch: compatibility mode (input command)")
-        return ShellTouchInjector()
-    }
-
-    @Suppress("DEPRECATION")
-    private fun screenInfo(): ScreenInfo {
-        val display = windowManager.defaultDisplay
-        val m = DisplayMetrics()
-        display.getRealMetrics(m)
-        return ScreenInfo(m.widthPixels, m.heightPixels, display.rotation)
-    }
-
-    private fun stopAll() {
-        countdownJob?.cancel()
-        countdownJob = null
-        val eng = engine
-        if (eng != null && eng.isRunning) {
-            eng.stop() // onFinished resets the UI
-        } else {
-            running = false
-            setRunningUi(false)
-            log("■ Stopped")
-        }
+        startedHere = true
+        if (!ScriptRunner.start(this, source, COUNTDOWN)) startedHere = false
     }
 
     private fun setRunningUi(on: Boolean) {
-        runBtn.text = if (on) "⏹ Stop" else "▶ Run in $COUNTDOWN s"
+        runBtn.text = if (on) "⏹ Stop" else "▶ Run"
         editor.isEnabled = !on
-        nameInput.isEnabled = !on
         blocks.locked = on
-        if (!on) {
+        if (on) {
+            statusView.setTextColor(Color.parseColor("#BDBDBD"))
+        } else {
+            startedHere = false
             blocks.showRunning(null)
             highlight(0)
+            validateNow()
         }
     }
 
@@ -551,13 +617,12 @@ class MainActivity : Activity() {
             else "Variables: " + varValues.entries.joinToString("   ") { "${it.key}=${it.value}" }
     }
 
-    private fun log(msg: String) {
-        ui.post {
-            logLines.addLast(msg)
-            while (logLines.size > 200) logLines.removeFirst()
-            logView.text = logLines.joinToString("\n")
-            logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
-        }
+    private fun appendLog(msg: String) {
+        logLines.addLast(msg)
+        while (logLines.size > 200) logLines.removeFirst()
+        logView.text = logLines.joinToString("\n")
+        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+        if (ScriptRunner.running) statusView.text = msg
     }
 
     private companion object {

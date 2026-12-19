@@ -3,7 +3,6 @@ package com.autoclick.app
 import android.content.ClipData
 import android.content.Context
 import android.graphics.Color
-import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.Editable
@@ -14,32 +13,40 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.EditText
-import android.widget.HorizontalScrollView
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import com.autoclick.core.BlockKind
 import com.autoclick.core.BlockNode
 import com.autoclick.core.Category
+import com.autoclick.core.GesturePreview
 import com.autoclick.core.Shape
 
 private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
+private val HEX_COLOR = Regex("#[0-9A-Fa-f]{6}")
+
 /** What is being dragged: either a new block from the palette or an existing block. */
 private class DragPayload(val kind: BlockKind?, val node: BlockNode?)
 
 /**
- * Scratch-style editor. Drag blocks from the palette (or tap one to append it),
- * drag the ☰ handle to move a block, drop a block on the palette to delete it.
- * C-shaped blocks (repeat, while, if/else) hold other blocks.
+ * Scratch-style editor.
+ *  - Pinch to zoom, drag empty space (or past the touch slop) to move around.
+ *  - togglePalette() opens a side list of blocks: tap to append, long-press to drag one in.
+ *  - Drag the ☰ handle to move a block; drop it on the red bar that appears to delete it.
+ *  - Touch blocks have a small preview thumbnail; tap it for the full-screen preview.
  */
-class BlockEditorView(context: Context) : LinearLayout(context) {
+class BlockEditorView(context: Context) : FrameLayout(context) {
 
     /** Called after every change (structure or field text). */
     var onChanged: (() -> Unit)? = null
+
+    /** Called when a block's thumbnail is tapped and it can be drawn. */
+    var onPreview: ((GesturePreview) -> Unit)? = null
 
     /** While true the workspace ignores touches (a script is running). */
     var locked = false
@@ -48,53 +55,56 @@ class BlockEditorView(context: Context) : LinearLayout(context) {
 
     private val roots = mutableListOf<BlockNode>()
     private val density = resources.displayMetrics.density
-    private val scroll = ScrollView(context)
+    private val zoom = ZoomPanLayout(context)
     private val workspace = LinearLayout(context)
-    private val palette = LinearLayout(context)
-    private val pills = LinearLayout(context)
+    private val palette = ScrollView(context)
+    private val trash = TextView(context)
     private val nodeViews = HashMap<BlockNode, View>()
+    private val thumbs = HashMap<BlockNode, MiniPreview>()
     private var runningNode: BlockNode? = null
     private var errorNodes: Set<BlockNode> = emptySet()
 
     init {
-        orientation = LinearLayout.VERTICAL
-
         workspace.orientation = LinearLayout.VERTICAL
-        workspace.setPadding(dp(4), dp(4), dp(4), dp(40))
-        scroll.addView(workspace, LinearLayout.LayoutParams(MATCH, WRAP))
-        addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        workspace.setPadding(dp(6), dp(6), dp(6), dp(120))
+        zoom.addView(workspace)
+        addView(zoom, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        palette.orientation = LinearLayout.VERTICAL
-        val tabs = LinearLayout(context)
-        for (c in Category.values()) {
-            val b = Button(context)
-            b.text = c.title
-            b.isAllCaps = false
-            b.setOnClickListener { selectCategory(c) }
-            tabs.addView(b, LinearLayout.LayoutParams(0, WRAP, 1f))
-        }
-        palette.addView(tabs)
-        val hs = HorizontalScrollView(context)
-        pills.orientation = LinearLayout.HORIZONTAL
-        hs.addView(pills)
-        palette.addView(hs)
-        addView(palette, LinearLayout.LayoutParams(MATCH, WRAP))
+        buildPalette()
+        val plp = FrameLayout.LayoutParams(dp(200), MATCH, Gravity.START)
+        plp.setMargins(dp(4), dp(4), 0, dp(60))
+        addView(palette, plp)
 
-        // Dropping an existing block on the palette deletes it.
-        palette.setOnDragListener { v, ev ->
+        trash.text = "🗑  Drop here to delete"
+        trash.setTextColor(Color.WHITE)
+        trash.gravity = Gravity.CENTER
+        trash.setBackgroundColor(TRASH_IDLE)
+        trash.alpha = 0f
+        trash.setOnDragListener { v, ev ->
             val payload = ev.localState as? DragPayload
             when (ev.action) {
-                DragEvent.ACTION_DRAG_STARTED -> payload?.node != null
+                DragEvent.ACTION_DRAG_STARTED -> {
+                    if (payload?.node != null) {
+                        v.alpha = 1f
+                        true
+                    } else {
+                        false
+                    }
+                }
                 DragEvent.ACTION_DRAG_ENTERED -> {
-                    v.setBackgroundColor(0x55FF3B30)
+                    v.setBackgroundColor(TRASH_HOT)
                     true
                 }
-                DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED -> {
-                    v.setBackgroundColor(0)
+                DragEvent.ACTION_DRAG_EXITED -> {
+                    v.setBackgroundColor(TRASH_IDLE)
+                    true
+                }
+                DragEvent.ACTION_DRAG_ENDED -> {
+                    v.alpha = 0f
+                    v.setBackgroundColor(TRASH_IDLE)
                     true
                 }
                 DragEvent.ACTION_DROP -> {
-                    v.setBackgroundColor(0)
                     val node = payload?.node
                     if (node != null) {
                         findParent(roots, node)?.remove(node)
@@ -108,20 +118,19 @@ class BlockEditorView(context: Context) : LinearLayout(context) {
                 else -> true
             }
         }
+        addView(trash, FrameLayout.LayoutParams(MATCH, dp(52), Gravity.BOTTOM))
 
-        // Auto-scroll while dragging near the top or bottom edge of the workspace.
-        workspace.setOnDragListener { v, ev ->
-            when (ev.action) {
-                DragEvent.ACTION_DRAG_STARTED -> ev.localState is DragPayload
-                DragEvent.ACTION_DRAG_LOCATION -> {
-                    autoScroll(v, ev)
-                    true
-                }
-                else -> true
-            }
-        }
+        val reset = TextView(context)
+        reset.text = "⤢"
+        reset.textSize = 20f
+        reset.setTextColor(Color.WHITE)
+        reset.gravity = Gravity.CENTER
+        reset.background = rounded(0xAA000000.toInt(), 20)
+        reset.setOnClickListener { zoom.reset() }
+        val rlp = FrameLayout.LayoutParams(dp(40), dp(40), Gravity.BOTTOM or Gravity.END)
+        rlp.setMargins(0, 0, dp(10), dp(60))
+        addView(reset, rlp)
 
-        selectCategory(Category.TOUCH)
         render()
     }
 
@@ -135,14 +144,15 @@ class BlockEditorView(context: Context) : LinearLayout(context) {
         render()
     }
 
+    fun togglePalette() {
+        palette.visibility = if (palette.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+    }
+
     /** Outlines the block that is executing right now (null clears it). */
     fun showRunning(node: BlockNode?) {
         runningNode = node
         applyStrokes()
-        if (node != null) {
-            val v = nodeViews[node]
-            if (v != null) v.requestRectangleOnScreen(Rect(0, 0, v.width, v.height))
-        }
+        if (node != null) nodeViews[node]?.let { zoom.reveal(it) }
     }
 
     /** Outlines blocks that have errors in red. */
@@ -155,12 +165,27 @@ class BlockEditorView(context: Context) : LinearLayout(context) {
         locked || super.onInterceptTouchEvent(ev)
 
     // ------------------------------------------------------------------
-    // palette
+    // palette (side list)
     // ------------------------------------------------------------------
 
-    private fun selectCategory(c: Category) {
-        pills.removeAllViews()
-        for (k in BlockKind.values().filter { it.category == c }) pills.addView(pill(k))
+    private fun buildPalette() {
+        val col = LinearLayout(context)
+        col.orientation = LinearLayout.VERTICAL
+        col.setPadding(dp(8), dp(8), dp(8), dp(8))
+        for (cat in Category.values()) {
+            val h = TextView(context)
+            h.text = cat.title.uppercase()
+            h.textSize = 11f
+            h.setTypeface(null, Typeface.BOLD)
+            h.setTextColor(cat.color)
+            h.setPadding(dp(4), dp(8), 0, dp(4))
+            col.addView(h)
+            for (k in BlockKind.values().filter { it.category == cat }) col.addView(pill(k))
+        }
+        palette.addView(col)
+        palette.background = rounded(0xF2202020.toInt(), 12)
+        palette.elevation = dp(8).toFloat()
+        palette.visibility = View.GONE
     }
 
     private fun pill(kind: BlockKind): View {
@@ -169,21 +194,24 @@ class BlockEditorView(context: Context) : LinearLayout(context) {
         tv.setTextColor(Color.WHITE)
         tv.setTypeface(null, Typeface.BOLD)
         tv.textSize = 14f
-        tv.setPadding(dp(14), dp(10), dp(14), dp(10))
-        tv.background = rounded(kind.category.color, 12)
-        val lp = LinearLayout.LayoutParams(WRAP, WRAP)
-        lp.setMargins(dp(4), dp(4), dp(4), dp(6))
+        tv.setPadding(dp(12), dp(10), dp(12), dp(10))
+        tv.background = rounded(kind.category.color, 10)
+        val lp = LinearLayout.LayoutParams(MATCH, WRAP)
+        lp.setMargins(0, 0, 0, dp(6))
         tv.layoutParams = lp
         tv.setOnClickListener {
             if (!locked) {
                 roots.add(BlockNode(kind))
                 render()
                 changed()
-                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
             }
         }
         tv.setOnLongClickListener {
-            if (!locked) startDrag(tv, DragPayload(kind, null))
+            if (!locked) {
+                startDrag(tv, DragPayload(kind, null))
+                // get out of the way so there is room to drop
+                post { palette.visibility = View.GONE }
+            }
             true
         }
         return tv
@@ -205,6 +233,7 @@ class BlockEditorView(context: Context) : LinearLayout(context) {
     private fun render() {
         workspace.removeAllViews()
         nodeViews.clear()
+        thumbs.clear()
         renderList(roots, workspace)
         applyStrokes()
     }
@@ -227,7 +256,7 @@ class BlockEditorView(context: Context) : LinearLayout(context) {
             v.setTextColor(0xFF888888.toInt())
             v.gravity = Gravity.CENTER
         }
-        v.layoutParams = LinearLayout.LayoutParams(MATCH, if (empty) dp(36) else dp(12))
+        v.layoutParams = LinearLayout.LayoutParams(MATCH, if (empty) dp(36) else dp(16))
         v.setOnDragListener { view, ev ->
             val payload = ev.localState as? DragPayload
             when (ev.action) {
@@ -285,11 +314,36 @@ class BlockEditorView(context: Context) : LinearLayout(context) {
         val flow = FlowLayout(context)
         val parts = node.kind.display.split("{}")
         for (i in parts.indices) {
-            val label = parts[i].trim()
-            if (label.isNotEmpty()) flow.addView(label(label))
-            if (i < node.fields.size) flow.addView(field(node, i))
+            val text = parts[i].trim()
+            if (text.isNotEmpty()) flow.addView(label(text))
+            if (i < node.fields.size) {
+                if (node.kind == BlockKind.IFPIXEL && i == 2) {
+                    val swatch = View(context)
+                    swatch.layoutParams = ViewGroup.LayoutParams(dp(24), dp(24))
+                    setSwatch(swatch, node.fields[2])
+                    flow.addView(field(node, i) { s -> setSwatch(swatch, s) })
+                    flow.addView(swatch)
+                } else {
+                    flow.addView(field(node, i))
+                }
+            }
         }
         header.addView(flow, LinearLayout.LayoutParams(0, WRAP, 1f))
+
+        if (node.kind.category == Category.TOUCH) {
+            val thumb = MiniPreview(context, node)
+            thumb.onOpen = { p ->
+                if (p == null) {
+                    Toast.makeText(context, "Preview needs plain numbers (no \$variables)", Toast.LENGTH_SHORT).show()
+                } else {
+                    onPreview?.invoke(p)
+                }
+            }
+            thumbs[node] = thumb
+            val tlp = LinearLayout.LayoutParams(dp(44), dp(44))
+            tlp.setMargins(dp(6), 0, dp(2), 0)
+            header.addView(thumb, tlp)
+        }
 
         val del = TextView(context)
         del.text = "✕"
@@ -340,7 +394,7 @@ class BlockEditorView(context: Context) : LinearLayout(context) {
         return t
     }
 
-    private fun field(node: BlockNode, index: Int): View {
+    private fun field(node: BlockNode, index: Int, onText: ((String) -> Unit)? = null): View {
         val e = EditText(context)
         e.setText(node.fields[index])
         e.setTextColor(Color.BLACK)
@@ -351,8 +405,14 @@ class BlockEditorView(context: Context) : LinearLayout(context) {
         e.setPadding(dp(8), dp(4), dp(8), dp(4))
         val wide = node.kind == BlockKind.IF || node.kind == BlockKind.WHILE
         e.minWidth = if (wide) dp(200) else dp(44)
+        if (node.kind == BlockKind.TAP && index == 2) {
+            e.hint = "auto"
+            e.setHintTextColor(0xFF9E9E9E.toInt())
+        }
         e.addTextChangedListener(afterText { s ->
             node.fields[index] = s
+            thumbs[node]?.refresh()
+            onText?.invoke(s)
             changed()
         })
         return e
@@ -379,9 +439,21 @@ class BlockEditorView(context: Context) : LinearLayout(context) {
         e.addTextChangedListener(afterText { s ->
             node.lines.clear()
             node.lines.addAll(s.split("\n"))
+            thumbs[node]?.refresh()
             changed()
         })
         return e
+    }
+
+    /** Small square next to the color field showing the color that was typed. */
+    private fun setSwatch(v: View, text: String) {
+        val t = text.trim()
+        val color = if (HEX_COLOR.matches(t)) Color.parseColor(t) else 0x33FFFFFF
+        v.background = GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(6).toFloat()
+            setStroke(dp(2), Color.WHITE)
+        }
     }
 
     // ------------------------------------------------------------------
@@ -425,15 +497,16 @@ class BlockEditorView(context: Context) : LinearLayout(context) {
         return null
     }
 
+    /** Pans the workspace while a block is dragged near the top or bottom edge. */
     private fun autoScroll(v: View, ev: DragEvent) {
         val loc = IntArray(2)
-        val sloc = IntArray(2)
+        val zloc = IntArray(2)
         v.getLocationOnScreen(loc)
-        scroll.getLocationOnScreen(sloc)
-        val y = loc[1] + ev.y - sloc[1]
+        zoom.getLocationOnScreen(zloc)
+        val y = loc[1] + ev.y * zoom.scale - zloc[1]
         val edge = dp(72)
-        if (y < edge) scroll.scrollBy(0, -dp(14))
-        else if (y > scroll.height - edge) scroll.scrollBy(0, dp(14))
+        if (y < edge) zoom.panBy(0f, dp(14).toFloat())
+        else if (y > zoom.height - edge) zoom.panBy(0f, -dp(14).toFloat())
     }
 
     // ------------------------------------------------------------------
@@ -468,6 +541,11 @@ class BlockEditorView(context: Context) : LinearLayout(context) {
         override fun afterTextChanged(s: Editable?) {
             block(s?.toString() ?: "")
         }
+    }
+
+    private companion object {
+        val TRASH_IDLE = 0xCCB71C1C.toInt()
+        val TRASH_HOT = 0xFFFF1744.toInt()
     }
 }
 
