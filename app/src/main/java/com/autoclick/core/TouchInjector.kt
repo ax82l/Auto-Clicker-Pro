@@ -1,8 +1,8 @@
 package com.autoclick.core
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -11,8 +11,8 @@ import kotlin.math.roundToInt
 
 /**
  * The only layer that touches the device. The Engine never knows how
- * input is injected, so phase 2 (raw /dev/input events, real multi-touch)
- * is just another implementation of this interface.
+ * input is injected: raw events and the `input` command are both just
+ * implementations of this interface.
  */
 interface TouchInjector : AutoCloseable {
     /** Smallest time between two sample points this injector can sustain. */
@@ -26,11 +26,13 @@ interface TouchInjector : AutoCloseable {
     suspend fun stroke(points: List<Point>, durationMs: Int)
 
     suspend fun multi(durationMs: Int, fingers: List<Finger>): Unit =
-        throw UnsupportedOperationException("multi-touch needs the raw-event injector (phase 2)")
+        throw UnsupportedOperationException(
+            "multi-touch needs raw touch mode (root; switch 'Touch' to Auto in the app)"
+        )
 }
 
 /**
- * Phase 1 injector: one persistent `su` shell, commands sent through `input`.
+ * Compatibility injector: one persistent `su` shell, commands sent through `input`.
  * Each command waits for a sentinel line so timing stays in sync.
  *
  * Requires root, and Android 10+ for `input motionevent` (curved strokes).
@@ -85,7 +87,10 @@ class ShellTouchInjector : TouchInjector {
     }
 
     override fun close() {
-        runCatching { writer.write("exit\n"); writer.flush() }
+        runCatching {
+            writer.write("exit\n")
+            writer.flush()
+        }
         process.destroy()
     }
 
