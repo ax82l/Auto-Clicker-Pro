@@ -175,14 +175,78 @@ class BlockCodecTest {
 
     @Test
     fun newBlocksProduceValidScript() {
-        val nodes = BlockKind.values().map { kind ->
+        // these only make sense inside another block, so they are tested separately
+        val contextual = setOf(BlockKind.BREAK, BlockKind.CONTINUE, BlockKind.FINGER)
+        val nodes = BlockKind.values().filter { it !in contextual }.map { kind ->
             BlockNode(kind).also { n ->
                 // an empty repeat / while / if is (rightly) reported as an error
-                if (kind.shape == Shape.C || kind.shape == Shape.IF) n.children.add(BlockNode(BlockKind.WAIT))
+                if ((kind.shape == Shape.C || kind.shape == Shape.IF) && n.children.isEmpty()) {
+                    n.children.add(BlockNode(BlockKind.WAIT))
+                }
             }
         }
         val text = BlockCodec.toScript(nodes).text
         val r = Parser.parse(text)
         assertTrue(r.errors.toString() + "\n" + text, r.ok)
+    }
+
+    @Test
+    fun breakAndContinueBlocksWorkInsideALoop() {
+        val loop = BlockNode(BlockKind.REPEAT)
+        loop.children.add(BlockNode(BlockKind.BREAK))
+        loop.children.add(BlockNode(BlockKind.CONTINUE))
+        val r = Parser.parse(BlockCodec.toScript(listOf(loop)).text)
+        assertTrue(r.errors.toString(), r.ok)
+    }
+
+    private val library = listOf(
+        "def circle cx cy r",
+        "  set a (\$cx + \$r)",
+        "  tap \$a \$cy",
+        "end",
+        "set k 10",
+        "sub k 3",
+        "mul k 2",
+        "div k 7",
+        "mod k 5",
+        "set x ((\$k * 2) + 10)",
+        "call circle 600 1300 400",
+        "include library",
+        "repeat 3",
+        "  if \$k > 1",
+        "    break",
+        "  else",
+        "    continue",
+        "  end",
+        "end",
+        "multi",
+        "  tap 100 200 80",
+        "  arc 300 1500 700 500 bend 40 600",
+        "end",
+        "pinch 540 1200 100 400 500 45",
+        "rotate 540 1200 250 0 90 600",
+        "circle 540 1200 300 800",
+        "rect 300 900 480 600 900",
+        "write \"Hi\" 200 1000 120 2500",
+        "key back",
+        "text \"hello\"",
+        "read score 100 50 300 80",
+        "if find coin.png sim 90 area 0 0 1080 1200",
+        "  tap \$found_x \$found_y",
+        "end",
+        "if findcolor #FF0000 tol 10",
+        "  tap 1 1",
+        "end"
+    ).joinToString("\n") + "\n"
+
+    @Test
+    fun everyNewConstructSurvivesABlockRoundTrip() {
+        val parsed = Parser.parse(library)
+        assertTrue(parsed.errors.toString(), parsed.ok)
+        val nodes = BlockCodec.fromCommands(parsed.commands)
+        assertEquals(library, BlockCodec.toScript(nodes).text)
+        val kinds = nodes.map { it.kind }
+        assertTrue(BlockKind.IFIMAGE in kinds && BlockKind.IFCOLOR in kinds && BlockKind.DEF in kinds)
+        assertEquals(2, nodes[kinds.indexOf(BlockKind.MULTI)].children.size)
     }
 }
