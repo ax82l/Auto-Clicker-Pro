@@ -3,6 +3,10 @@ package com.autoclick.app
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.TimePickerDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -32,8 +36,15 @@ import android.widget.Toast
 import com.autoclick.core.BlockCodec
 import com.autoclick.core.BlockNode
 import com.autoclick.core.Command
+import com.autoclick.core.DryRun
 import com.autoclick.core.ParseResult
 import com.autoclick.core.Parser
+import com.autoclick.core.Schedule
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * Main screen. The top bar is as small as possible so the block workspace gets the space:
@@ -62,6 +73,7 @@ class MainActivity : Activity() {
     private var scriptName = ""
     private var startedHere = false
     private val ui = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val errorSpans = mutableListOf<Any>()
     private var runSpan: Any? = null
@@ -113,9 +125,23 @@ class MainActivity : Activity() {
         setRunningUi(ScriptRunner.running)
     }
 
+    override fun onResume() {
+        super.onResume()
+        // A recording or a capture may have changed the current script while the app was away.
+        val current = store.currentName
+        if (!ScriptRunner.running && current.isNotEmpty() && current != scriptName) {
+            val text = store.read(current)
+            if (text != null) {
+                scriptName = current
+                updateNameLabel()
+                loadScript(text)
+            }
+        }
+    }
+
     override fun onPause() {
         super.onPause()
-        // The floating panel runs the saved copy, so keep it up to date.
+        // The floating panel and schedules run the saved copy, so keep it up to date.
         if (!ScriptRunner.running) saveCurrent()
     }
 
@@ -123,6 +149,7 @@ class MainActivity : Activity() {
         super.onDestroy()
         ScriptRunner.removeListener(runnerListener)
         ui.removeCallbacksAndMessages(null)
+        scope.cancel()
     }
 
     // ------------------------------------------------------------------
@@ -266,28 +293,41 @@ class MainActivity : Activity() {
 
     private fun showMenu(anchor: View) {
         val p = PopupMenu(this, anchor)
-        p.menu.add(0, 1, 0, "New")
-        p.menu.add(0, 2, 1, "Save")
-        p.menu.add(0, 3, 2, "Open…")
-        p.menu.add(0, 4, 3, "Rename…")
-        p.menu.add(0, 5, 4, "Delete")
-        p.menu.add(
-            0, 6, 5,
-            if (OverlayService.running) "Floating panel: turn off" else "Floating panel: turn on"
-        )
-        p.menu.add(
-            0, 7, 6,
+        var order = 0
+        fun item(id: Int, title: String) {
+            p.menu.add(0, id, order++, title)
+        }
+        item(1, "New")
+        item(2, "Save")
+        item(3, "Open…")
+        item(4, "Rename…")
+        item(5, "Delete")
+        item(6, "Preview whole script")
+        item(7, "Templates…")
+        item(8, "Capture template (3 s)")
+        item(9, "Record touches…")
+        item(10, "Schedules…")
+        item(11, "Run log")
+        item(12, if (OverlayService.running) "Floating panel: turn off" else "Floating panel: turn on")
+        item(
+            13,
             if (store.compatMode) "Touch mode: Compat (switch to Auto)" else "Touch mode: Auto (switch to Compat)"
         )
-        p.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
+        p.setOnMenuItemClickListener { it ->
+            when (it.itemId) {
                 1 -> newScript()
                 2 -> toast("Saved: " + saveCurrent())
                 3 -> openDialog()
                 4 -> renameDialog()
                 5 -> deleteCurrent()
-                6 -> toggleOverlay()
-                7 -> toggleTouchMode()
+                6 -> previewScript(true)
+                7 -> templatesDialog()
+                8 -> captureTemplateLater()
+                9 -> recordHint()
+                10 -> schedulesDialog()
+                11 -> logDialog()
+                12 -> toggleOverlay()
+                13 -> toggleTouchMode()
             }
             true
         }
@@ -386,13 +426,226 @@ class MainActivity : Activity() {
     }
 
     private fun startOverlay() {
+        askNotificationPermission()
+        startForegroundService(Intent(this, OverlayService::class.java))
+        moveTaskToBack(true)
+    }
+
+    private fun askNotificationPermission() {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
-        startForegroundService(Intent(this, OverlayService::class.java))
+    }
+
+    private fun recordHint() {
+        if (busy()) return
+        if (OverlayService.running) {
+            toast("Use ⏺ on the floating panel: press it, touch the screen, press ⏹")
+            moveTaskToBack(true)
+        } else {
+            toast("Turning the floating panel on. Use its ⏺ button to record.")
+            toggleOverlay()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // templates (images for 'find')
+    // ------------------------------------------------------------------
+
+    private fun captureTemplateLater() {
+        if (busy()) return
+        toast("Switch to the screen you want in 3 seconds…")
         moveTaskToBack(true)
+        ui.postDelayed({
+            Thread {
+                val error = CaptureFlow.captureAndOpen(applicationContext)
+                if (error != null) runOnUiThread { toast(error) }
+            }.start()
+        }, 3000)
+    }
+
+    private fun templatesDialog() {
+        val names = TemplateStore.names(this)
+        if (names.isEmpty()) {
+            toast("No templates yet. Use 'Capture template' or the 📷 button on the panel.")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Templates (tap one to delete it)")
+            .setItems(names.toTypedArray()) { _, index ->
+                val name = names[index]
+                AlertDialog.Builder(this)
+                    .setMessage("Use it with:  find $name sim 90\n\nDelete template \"$name\"?")
+                    .setPositiveButton("Delete") { _, _ -> TemplateStore.delete(this, name) }
+                    .setNeutralButton("Copy usage") { _, _ -> copy("find $name sim 90") }
+                    .setNegativeButton("Keep", null)
+                    .show()
+            }
+            .show()
+    }
+
+    private fun copy(text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("autoclick", text))
+        toast("Copied")
+    }
+
+    // ------------------------------------------------------------------
+    // schedules
+    // ------------------------------------------------------------------
+
+    private fun schedulesDialog() {
+        val list = ScheduleStore.all(this)
+        val labels = list.map { "${it.script} — ${it.describe()}" + if (it.enabled) "" else "  (off)" }
+        val b = AlertDialog.Builder(this).setTitle("Schedules")
+        if (list.isEmpty()) {
+            b.setMessage("Nothing scheduled yet. Add one to run a saved script at a time or every few minutes.")
+        } else {
+            b.setItems(labels.toTypedArray()) { _, index -> scheduleOptions(list[index]) }
+        }
+        b.setPositiveButton("Add…") { _, _ -> addScheduleDialog() }
+        b.setNegativeButton("Close", null)
+        b.show()
+    }
+
+    private fun scheduleOptions(s: Schedule) {
+        AlertDialog.Builder(this)
+            .setTitle("${s.script} — ${s.describe()}")
+            .setPositiveButton(if (s.enabled) "Turn off" else "Turn on") { _, _ ->
+                ScheduleStore.setEnabled(this, s.id, !s.enabled)
+                val now = ScheduleStore.find(this, s.id)
+                if (now != null) {
+                    if (now.enabled) Scheduler.schedule(this, now) else Scheduler.cancel(this, s.id)
+                }
+            }
+            .setNeutralButton("Delete") { _, _ ->
+                Scheduler.cancel(this, s.id)
+                ScheduleStore.remove(this, s.id)
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun addScheduleDialog() {
+        saveCurrent()
+        val names = store.names()
+        if (names.isEmpty()) {
+            toast("Save a script first")
+            return
+        }
+        askNotificationPermission()
+        grantExactAlarms()
+        AlertDialog.Builder(this)
+            .setTitle("Which script?")
+            .setItems(names.toTypedArray()) { _, index ->
+                val script = names[index]
+                AlertDialog.Builder(this)
+                    .setTitle("When?")
+                    .setItems(arrayOf("Every N minutes", "Every day at a time")) { _, which ->
+                        if (which == 0) askInterval(script) else askTime(script)
+                    }
+                    .show()
+            }
+            .show()
+    }
+
+    private fun askInterval(script: String) {
+        val input = EditText(this)
+        input.inputType = InputType.TYPE_CLASS_NUMBER
+        input.setText("30")
+        AlertDialog.Builder(this)
+            .setTitle("Run every how many minutes?")
+            .setView(input)
+            .setPositiveButton("OK") { _, _ ->
+                val minutes = input.text.toString().toIntOrNull() ?: 0
+                if (minutes < 1) {
+                    toast("Enter 1 or more")
+                } else {
+                    val s = ScheduleStore.add(this, script, minutes, -1)
+                    Scheduler.schedule(this, s)
+                    toast("Scheduled: ${s.describe()}")
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun askTime(script: String) {
+        TimePickerDialog(this, { _, hour, minute ->
+            val s = ScheduleStore.add(this, script, 0, hour * 60 + minute)
+            Scheduler.schedule(this, s)
+            toast("Scheduled: ${s.describe()}")
+        }, 8, 0, true).show()
+    }
+
+    /** With root, exact alarms can be allowed directly (otherwise runs may be a few minutes late). */
+    private fun grantExactAlarms() {
+        Thread {
+            try {
+                ProcessBuilder("su", "-c", "appops set $packageName SCHEDULE_EXACT_ALARM allow")
+                    .redirectErrorStream(true)
+                    .start()
+                    .waitFor()
+            } catch (e: Exception) {
+                // ignore
+            }
+        }.start()
+    }
+
+    // ------------------------------------------------------------------
+    // run log
+    // ------------------------------------------------------------------
+
+    private fun logDialog() {
+        val text = RunLog.read(this).ifBlank { "(the log is empty)" }
+        val shown = text.takeLast(20_000)
+        val tv = TextView(this)
+        tv.typeface = Typeface.MONOSPACE
+        tv.textSize = 11f
+        tv.setPadding(dp(12), dp(8), dp(12), dp(8))
+        tv.text = shown
+        val sv = ScrollView(this)
+        sv.addView(tv)
+        AlertDialog.Builder(this)
+            .setTitle("Run log (last runs)")
+            .setView(sv)
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Copy") { _, _ -> copy(text) }
+            .setNegativeButton("Clear") { _, _ ->
+                RunLog.clear(this)
+                toast("Log cleared")
+            }
+            .show()
+        sv.post { sv.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    // ------------------------------------------------------------------
+    // whole-script preview
+    // ------------------------------------------------------------------
+
+    private fun previewScript(pixelMatch: Boolean) {
+        val result = validateNow()
+        if (!result.ok) {
+            toast("Fix the errors first")
+            return
+        }
+        if (result.commands.isEmpty()) {
+            toast("The script is empty")
+            return
+        }
+        toast("Simulating…")
+        scope.launch {
+            val sim = DryRun.simulate(result.commands, { name -> store.read(name) }, pixelMatch)
+            ui.post {
+                if (sim.events.isEmpty()) {
+                    toast(sim.error ?: "The script does not touch the screen")
+                } else {
+                    ScriptPreviewDialog.show(this@MainActivity, sim, pixelMatch) { match -> previewScript(match) }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -539,6 +792,8 @@ class MainActivity : Activity() {
                 is Command.Repeat -> countCommands(c.body)
                 is Command.While -> countCommands(c.body)
                 is Command.If -> countCommands(c.thenBody) + countCommands(c.elseBody)
+                is Command.Def -> countCommands(c.body)
+                is Command.Multi -> countCommands(c.body)
                 else -> 0
             }
         }
@@ -590,6 +845,7 @@ class MainActivity : Activity() {
             toast("The script is empty")
             return
         }
+        saveCurrent() // includes read the saved copies of other scripts
         nodeAtLine = rendered?.lineOf?.entries?.associate { it.value to it.key } ?: emptyMap()
         varValues.clear()
         showVars()

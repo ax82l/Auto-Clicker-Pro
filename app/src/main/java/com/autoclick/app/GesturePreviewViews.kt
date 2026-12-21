@@ -153,10 +153,19 @@ class PreviewCanvas(
     }
     private val path = Path()
 
+    private fun totalMs(): Long = max(preview.durationMs.toLong(), 700L)
+
+    /** 0..1 progress of stroke [i] on the shared timeline (strokes may start later and last different times). */
+    private fun strokeProgress(i: Int): Float {
+        val timeMs = this.progress * totalMs()
+        val local = (timeMs - preview.startsMs[i]) / max(preview.durationsMs[i], 1)
+        return local.coerceIn(0f, 1f)
+    }
+
     fun replay() {
         animator.cancel()
         // Real duration, but never so short that you cannot see it.
-        animator.setDuration(max(preview.durationMs.toLong(), 700L))
+        animator.setDuration(totalMs())
         animator.start()
     }
 
@@ -187,7 +196,8 @@ class PreviewCanvas(
         val sx = width / screen.width.toFloat()
         val sy = height / screen.height.toFloat()
 
-        for (stroke in preview.strokes) {
+        for ((si, stroke) in preview.strokes.withIndex()) {
+            val progress = strokeProgress(si)
             val n = stroke.size
             if (n == 1) {
                 // tap / hold: a dot with a ripple that spreads while the finger is down

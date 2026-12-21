@@ -30,6 +30,12 @@ private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
 private val HEX_COLOR = Regex("#[0-9A-Fa-f]{6}")
 
+/** Blocks whose first field is free text (conditions, function names with parameters, ...). */
+private val WIDE_KINDS = setOf(
+    BlockKind.IF, BlockKind.WHILE, BlockKind.IFIMAGE, BlockKind.IFCOLOR,
+    BlockKind.DEF, BlockKind.CALL, BlockKind.INCLUDE
+)
+
 /** What is being dragged: either a new block from the palette or an existing block. */
 private class DragPayload(val kind: BlockKind?, val node: BlockNode?)
 
@@ -330,7 +336,7 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
         }
         header.addView(flow, LinearLayout.LayoutParams(0, WRAP, 1f))
 
-        if (node.kind.category == Category.TOUCH) {
+        if (node.kind.category == Category.TOUCH && node.kind != BlockKind.FINGER) {
             val thumb = MiniPreview(context, node)
             thumb.onOpen = { p ->
                 if (p == null) {
@@ -403,7 +409,7 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
         e.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         e.background = rounded(Color.WHITE, 8)
         e.setPadding(dp(8), dp(4), dp(8), dp(4))
-        val wide = node.kind == BlockKind.IF || node.kind == BlockKind.WHILE
+        val wide = node.kind in WIDE_KINDS
         e.minWidth = if (wide) dp(200) else dp(44)
         if (node.kind == BlockKind.TAP && index == 2) {
             e.hint = "auto"
@@ -411,7 +417,7 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
         }
         e.addTextChangedListener(afterText { s ->
             node.fields[index] = s
-            thumbs[node]?.refresh()
+            refreshThumbs()
             onText?.invoke(s)
             changed()
         })
@@ -439,7 +445,7 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
         e.addTextChangedListener(afterText { s ->
             node.lines.clear()
             node.lines.addAll(s.split("\n"))
-            thumbs[node]?.refresh()
+            refreshThumbs()
             changed()
         })
         return e
@@ -526,6 +532,10 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
 
     private fun changed() {
         onChanged?.invoke()
+    }
+
+    private fun refreshThumbs() {
+        for (t in thumbs.values) t.refresh()
     }
 
     private fun dp(v: Int) = (v * density).toInt()

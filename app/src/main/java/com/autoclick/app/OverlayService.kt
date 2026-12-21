@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
@@ -25,14 +26,18 @@ import android.widget.TextView
 import android.widget.Toast
 
 /**
- * The floating panel: ▶/⏹ runs or stops the current script, ⚙ opens the app,
- * ✥ drags the panel, ✕ closes it. Lives in a foreground service so Android keeps it alive.
+ * The floating panel:
+ *   ▶/⏹ run or stop the current script    ⏺ record your touches into a new script
+ *   📷 screenshot to capture a template     ⚙ open the app
+ *   ✥ drag the panel                        ✕ close the panel
+ * Lives in a foreground service so Android keeps it alive.
  */
 class OverlayService : Service() {
 
     private lateinit var wm: WindowManager
     private var panel: View? = null
     private var playBtn: TextView? = null
+    private var recBtn: TextView? = null
     private val ui = Handler(Looper.getMainLooper())
 
     private val runnerListener = object : ScriptRunner.Listener {
@@ -66,6 +71,7 @@ class OverlayService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         running = false
+        if (RecordController.recording) RecordController.stop(applicationContext, null)
         ScriptRunner.removeListener(runnerListener)
         panel?.let { runCatching { wm.removeView(it) } }
         panel = null
@@ -113,20 +119,21 @@ class OverlayService : Service() {
             t.textSize = size
             t.setTextColor(Color.WHITE)
             t.gravity = Gravity.CENTER
-            t.minWidth = dp(48)
-            t.minHeight = dp(46)
+            t.minWidth = dp(46)
+            t.minHeight = dp(42)
             return t
         }
 
-        val play = button("▶", 24f)
-        val gear = button("⚙", 22f)
-        val handle = button("✥", 24f)
-        val close = button("✕", 16f)
+        val play = button("▶", 22f)
+        val rec = button("⏺", 20f)
+        val shot = button("📷", 18f)
+        val gear = button("⚙", 20f)
+        val handle = button("✥", 22f)
+        val close = button("✕", 15f)
         playBtn = play
-        col.addView(play)
-        col.addView(gear)
-        col.addView(handle)
-        col.addView(close)
+        recBtn = rec
+        rec.setTextColor(0xFFFF5252.toInt())
+        for (b in listOf(play, rec, shot, gear, handle, close)) col.addView(b)
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -138,9 +145,11 @@ class OverlayService : Service() {
         )
         lp.gravity = Gravity.TOP or Gravity.START
         lp.x = dp(8)
-        lp.y = dp(200)
+        lp.y = dp(160)
 
         play.setOnClickListener { togglePlay() }
+        rec.setOnClickListener { toggleRecord(col, rec) }
+        shot.setOnClickListener { captureTemplate() }
 
         gear.setOnClickListener {
             val i = Intent(this, MainActivity::class.java)
@@ -187,6 +196,43 @@ class OverlayService : Service() {
             return
         }
         ScriptRunner.start(this, text, 0)
+    }
+
+    private fun toggleRecord(panelView: View, button: TextView) {
+        if (RecordController.recording) {
+            // The tap on this very button must not end up in the script.
+            val loc = IntArray(2)
+            panelView.getLocationOnScreen(loc)
+            val area = Rect(loc[0], loc[1], loc[0] + panelView.width, loc[1] + panelView.height)
+            val name = RecordController.stop(applicationContext, area)
+            button.text = "⏺"
+            if (name == null) {
+                Toast.makeText(this, "Nothing was recorded", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Saved as '$name'. Open the app to edit it.", Toast.LENGTH_LONG).show()
+            }
+        } else {
+            val error = RecordController.start(applicationContext)
+            if (error != null) {
+                Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+            } else {
+                button.text = "⏹"
+                Toast.makeText(this, "Recording… touch the screen, then press ⏹", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /** Hides the panel for a moment so it is not in the screenshot, then opens the capture screen. */
+    private fun captureTemplate() {
+        panel?.visibility = View.INVISIBLE
+        Thread {
+            Thread.sleep(300)
+            val error = CaptureFlow.captureAndOpen(applicationContext)
+            ui.post {
+                panel?.visibility = View.VISIBLE
+                if (error != null) Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+            }
+        }.start()
     }
 
     companion object {

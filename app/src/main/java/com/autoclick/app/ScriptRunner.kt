@@ -35,8 +35,9 @@ object ScreenUtil {
 }
 
 /**
- * Runs scripts. One instance for the whole app, so the main screen and the floating
- * panel always agree on what is running. Listener callbacks come from background threads.
+ * Runs scripts. One instance for the whole app, so the main screen, the floating panel and
+ * scheduled runs always agree on what is running. Listener callbacks come from background threads.
+ * Every executed command and every error goes to the run log file.
  */
 object ScriptRunner {
 
@@ -53,6 +54,8 @@ object ScriptRunner {
 
     @Volatile private var injector: TouchInjector? = null
     @Volatile private var engine: Engine? = null
+    @Volatile private var app: Context? = null
+    @Volatile private var sourceLines: List<String> = emptyList()
     private var countdownJob: Job? = null
 
     @Volatile
@@ -72,6 +75,8 @@ object ScriptRunner {
      * script cannot start.
      */
     fun start(context: Context, source: String, countdownSec: Int): Boolean {
+        val appCtx = context.applicationContext
+        app = appCtx
         if (running) return false
         val parsed = Parser.parse(source)
         if (!parsed.ok) {
@@ -84,24 +89,33 @@ object ScriptRunner {
             return false
         }
 
-        val app = context.applicationContext
-        val compat = ScriptStore(app).compatMode
+        val store = ScriptStore(appCtx)
+        val compat = store.compatMode
+        sourceLines = source.lines()
         setRunning(true)
+        RunLog.append(appCtx, "---- run started ----")
         countdownJob = scope.launch {
             for (s in countdownSec downTo 1) {
                 log("▶ Starting in $s… switch to the target app")
                 delay(1000)
             }
             val inj = try {
-                injector ?: createInjector(app, compat).also { injector = it }
+                injector ?: createInjector(appCtx, compat).also { injector = it }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 log("✖ Could not start touch injection: ${e.message}")
+                fail(appCtx, "Could not start touch injection: ${e.message}")
                 setRunning(false)
                 return@launch
             }
-            val eng = Engine(inj, engineListener, pixels)
+            val vision = AndroidVision(appCtx, pixels)
+            val eng = Engine(
+                inj, engineListener, pixels,
+                resolver = { name -> store.read(name) },
+                finder = vision,
+                textReader = vision
+            )
             engine = eng
             eng.start(scope, parsed.commands)
         }
@@ -126,9 +140,9 @@ object ScriptRunner {
         injector = null
     }
 
-    private suspend fun createInjector(app: Context, compat: Boolean): TouchInjector {
+    private suspend fun createInjector(ctx: Context, compat: Boolean): TouchInjector {
         if (!compat) {
-            val raw = RawTouchInjector.open(android.os.Process.is64Bit()) { ScreenUtil.info(app) }
+            val raw = RawTouchInjector.open(android.os.Process.is64Bit()) { ScreenUtil.info(ctx) }
             if (raw != null) {
                 log("Touch: raw events (${raw.device.path})")
                 return raw
@@ -139,15 +153,24 @@ object ScriptRunner {
         return ShellTouchInjector()
     }
 
+    private fun fail(ctx: Context, message: String) {
+        Notifier.alert(ctx, "Script failed", message)
+    }
+
     private val engineListener = object : EngineListener {
         override fun onStarted() = log("▶ Started")
 
         override fun onLine(line: Int, command: Command) {
+            val ctx = app
+            if (ctx != null) {
+                val text = sourceLines.getOrNull(line - 1)?.trim() ?: ""
+                RunLog.append(ctx, "L$line: $text") // the file gets every command, the screen log does not
+            }
             for (l in listeners) l.onLine(line, command)
         }
 
         override fun onLoopIteration(line: Int, iteration: Int, total: Int) {
-            // Tight loops would flood the log, so only report some iterations.
+            // Tight loops would flood the screen log, so only report some iterations.
             if (iteration == 1 || iteration % 25 == 0) {
                 log("↻ Line $line: loop $iteration" + if (total > 0) " / $total" else "")
             }
@@ -158,7 +181,9 @@ object ScriptRunner {
         }
 
         override fun onError(line: Int, message: String) {
-            log("✖ " + (if (line > 0) "Line $line: " else "") + message)
+            val text = "✖ " + (if (line > 0) "Line $line: " else "") + message
+            log(text)
+            app?.let { fail(it, text) }
             resetInjector() // a failed shell is useless
         }
 
@@ -174,6 +199,7 @@ object ScriptRunner {
     }
 
     private fun log(msg: String) {
+        app?.let { RunLog.append(it, msg) }
         for (l in listeners) l.onLog(msg)
     }
 }
