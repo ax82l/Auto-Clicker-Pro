@@ -1,39 +1,41 @@
-# Example script: counter, random wait, curved gestures, conditions
-jitter 4
+# Example: functions, math, loops, multi-touch and screen checks
+include library            # functions (def) from another saved script, optional
+jitter 3
 set n 0
 
+def ring cx cy r
+  circle $cx $cy $r 800
+  tap $cx $cy
+end
+
+call ring 540 1200 300
+
 repeat 5
-  tap 540 1200
   add n 1
-  wait 300..700
+  set x = $n * 100 + 100
+  tap $x 600 60            # a tap that lasts 60 ms
+  if $n == 4
+    continue
+  end
+  wait 150..400
 end
 
-# straight and curved swipes
-swipe 300 1500 300 500 400
-arc 300 1500 700 500 bend 40 600
-bezier 300 1500 900 1000 300 500 700
-
-# free stroke through points
-path 800
-  300 1500
-  520 1200
-  250 900
-  400 500
+# two gestures at once, each with its own duration
+multi
+  arc 300 1500 700 500 bend 40 600
+  bezier 300 1500 900 1000 300 500 700
 end
 
-# two fingers at once (raw touch mode only)
-multi 500
-  finger 300 1000 300 600
-  finger 700 1000 700 1400
-end
+pinch 540 1200 100 400 500
+rotate 540 1200 250 0 90 600
+write "HELLO" 150 800 140 3000
 
-# react to the screen (needs root)
-if pixel 540 1200 #FF0000 tol 10
-  tap 540 1200
-else
-  wait 200
+# react to the screen (needs root; capture templates from the panel's camera button)
+if find coin.png sim 90
+  tap $found_x $found_y
 end
-
-if $n >= 5
+read score 100 50 300 80
+if $score >= 100
+  key back
   stop
 end
