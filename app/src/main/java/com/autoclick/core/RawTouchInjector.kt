@@ -12,7 +12,10 @@ import java.io.OutputStream
 /**
  * Writes Linux input events straight to the touchscreen device through a root
  * `cat` process. This gives smooth curves (about 8 ms between samples) and real
- * multi-touch (protocol B devices).
+ * multi-touch (protocol B devices) where every finger can have its own duration.
+ *
+ * Key presses and typed text still go through the `input` command (a shell is opened
+ * only when one of them is used).
  *
  * Use [open] to create one; it returns null if the touchscreen cannot be found
  * or opened, so the caller can fall back to [ShellTouchInjector].
@@ -27,14 +30,15 @@ class RawTouchInjector private constructor(
     private val out: OutputStream = process.outputStream.buffered()
     private val lock = Mutex()
     private var nextId = 100
+    private var shellInstance: ShellTouchInjector? = null
 
     override val minStepMs: Int = 8
 
     override suspend fun tap(x: Int, y: Int) =
-        gesture(listOf(listOf(Point(x.toFloat(), y.toFloat()))), 30)
+        multiStrokes(listOf(TimedStroke(listOf(Point(x.toFloat(), y.toFloat())), StrokePlanner.DEFAULT_TAP_MS)))
 
     override suspend fun hold(x: Int, y: Int, durationMs: Int) =
-        gesture(listOf(listOf(Point(x.toFloat(), y.toFloat()))), durationMs)
+        multiStrokes(listOf(TimedStroke(listOf(Point(x.toFloat(), y.toFloat())), durationMs)))
 
     override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int) =
         stroke(
@@ -47,19 +51,20 @@ class RawTouchInjector private constructor(
         )
 
     override suspend fun stroke(points: List<Point>, durationMs: Int) =
-        gesture(listOf(points), durationMs)
+        multiStrokes(listOf(TimedStroke(points, durationMs)))
 
-    override suspend fun multi(durationMs: Int, fingers: List<Finger>) {
-        val n = Curves.steps(durationMs, minStepMs)
-        gesture(fingers.map { Curves.line(it.from, it.to, n) }, durationMs)
-    }
+    override suspend fun key(code: Int) = shell().key(code)
+
+    override suspend fun typeText(text: String) = shell().typeText(text)
 
     /**
-     * Every stroke must have the same number of points. One point means a stationary
-     * touch held for durationMs.
+     * All fingers go down together. About every [minStepMs] each finger is moved to where its
+     * stroke is at that moment; a finger is lifted as soon as its own duration is over.
      */
-    private suspend fun gesture(strokes: List<List<Point>>, durationMs: Int) = lock.withLock {
-        require(strokes.isNotEmpty() && strokes.all { it.isNotEmpty() }) { "empty gesture" }
+    override suspend fun multiStrokes(strokes: List<TimedStroke>) = lock.withLock {
+        require(strokes.isNotEmpty() && strokes.all { it.points.isNotEmpty() && it.durationMs > 0 }) {
+            "empty gesture"
+        }
         if (strokes.size > device.maxSlot + 1) {
             throw UnsupportedOperationException(
                 "this touchscreen supports only ${device.maxSlot + 1} fingers at once"
@@ -67,24 +72,23 @@ class RawTouchInjector private constructor(
         }
         val info = screen()
         val ids = IntArray(strokes.size) { newId() }
-        val steps = strokes[0].size
+        val alive = BooleanArray(strokes.size) { true }
+        val total = strokes.maxOf { it.durationMs }
 
         send(downFrame(strokes, ids, info))
+        val startNs = System.nanoTime()
         try {
-            if (steps == 1) {
-                delay(durationMs.toLong())
-            } else {
-                val startNs = System.nanoTime()
-                for (i in 1 until steps) {
-                    val targetMs = durationMs.toLong() * i / (steps - 1)
-                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000
-                    if (targetMs > elapsedMs) delay(targetMs - elapsedMs)
-                    send(moveFrame(strokes, i, info))
-                }
+            while (true) {
+                val t = ((System.nanoTime() - startNs) / 1_000_000).toInt()
+                send(moveFrame(strokes, alive, t, info))
+                if (t >= total) break
+                delay(minStepMs.toLong())
             }
         } finally {
-            // Always lift every finger, even if the script was stopped mid-gesture.
-            withContext(NonCancellable) { send(upFrame(strokes.size)) }
+            // Always lift every finger that is still down, even if the script was stopped.
+            withContext(NonCancellable) {
+                if (alive.any { it }) send(liftFrame(alive))
+            }
         }
     }
 
@@ -93,19 +97,30 @@ class RawTouchInjector private constructor(
         return nextId
     }
 
+    private fun pointAt(s: TimedStroke, progress: Double): Point {
+        val pts = s.points
+        if (pts.size == 1) return pts[0]
+        val f = progress.coerceIn(0.0, 1.0) * (pts.size - 1)
+        val i = f.toInt().coerceAtMost(pts.size - 2)
+        val t = (f - i).toFloat()
+        val a = pts[i]
+        val b = pts[i + 1]
+        return Point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+    }
+
     private fun MutableList<Ev>.addPosition(p: Point, info: ScreenInfo) {
         val (rx, ry) = Evdev.toRaw(p.x, p.y, info, device)
         add(Ev(Evdev.EV_ABS, Evdev.ABS_MT_POSITION_X, rx))
         add(Ev(Evdev.EV_ABS, Evdev.ABS_MT_POSITION_Y, ry))
     }
 
-    private fun downFrame(strokes: List<List<Point>>, ids: IntArray, info: ScreenInfo): List<Ev> =
+    private fun downFrame(strokes: List<TimedStroke>, ids: IntArray, info: ScreenInfo): List<Ev> =
         buildList {
             strokes.forEachIndexed { i, s ->
                 add(Ev(Evdev.EV_ABS, Evdev.ABS_MT_SLOT, i))
                 add(Ev(Evdev.EV_ABS, Evdev.ABS_MT_TRACKING_ID, ids[i]))
                 if (i == 0) add(Ev(Evdev.EV_KEY, Evdev.BTN_TOUCH, 1))
-                addPosition(s[0], info)
+                addPosition(s.points[0], info)
                 if (device.maxPressure > 0) {
                     add(Ev(Evdev.EV_ABS, Evdev.ABS_MT_PRESSURE, minOf(device.maxPressure, 60).coerceAtLeast(1)))
                 }
@@ -116,20 +131,32 @@ class RawTouchInjector private constructor(
             add(Evdev.SYN)
         }
 
-    private fun moveFrame(strokes: List<List<Point>>, index: Int, info: ScreenInfo): List<Ev> =
+    /** Moves every finger that is still down; fingers whose time is up end on their last point and are lifted. */
+    private fun moveFrame(strokes: List<TimedStroke>, alive: BooleanArray, t: Int, info: ScreenInfo): List<Ev> =
         buildList {
-            strokes.forEachIndexed { i, s ->
+            for (i in strokes.indices) {
+                if (!alive[i]) continue
+                val s = strokes[i]
+                val finished = t >= s.durationMs
+                val progress = if (finished) 1.0 else t / s.durationMs.toDouble()
                 add(Ev(Evdev.EV_ABS, Evdev.ABS_MT_SLOT, i))
-                addPosition(s[index], info)
+                addPosition(pointAt(s, progress), info)
+                if (finished) {
+                    add(Ev(Evdev.EV_ABS, Evdev.ABS_MT_TRACKING_ID, -1))
+                    alive[i] = false
+                }
             }
+            if (alive.none { it }) add(Ev(Evdev.EV_KEY, Evdev.BTN_TOUCH, 0))
             add(Evdev.SYN)
         }
 
-    private fun upFrame(fingerCount: Int): List<Ev> =
+    private fun liftFrame(alive: BooleanArray): List<Ev> =
         buildList {
-            for (i in 0 until fingerCount) {
+            for (i in alive.indices) {
+                if (!alive[i]) continue
                 add(Ev(Evdev.EV_ABS, Evdev.ABS_MT_SLOT, i))
                 add(Ev(Evdev.EV_ABS, Evdev.ABS_MT_TRACKING_ID, -1))
+                alive[i] = false
             }
             add(Ev(Evdev.EV_KEY, Evdev.BTN_TOUCH, 0))
             add(Evdev.SYN)
@@ -140,9 +167,13 @@ class RawTouchInjector private constructor(
         out.flush()
     }
 
+    private fun shell(): ShellTouchInjector =
+        shellInstance ?: ShellTouchInjector().also { shellInstance = it }
+
     override fun close() {
         runCatching { out.close() }
         process.destroy()
+        shellInstance?.close()
     }
 
     companion object {

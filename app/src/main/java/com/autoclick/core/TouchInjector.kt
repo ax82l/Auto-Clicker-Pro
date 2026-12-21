@@ -25,10 +25,22 @@ interface TouchInjector : AutoCloseable {
     /** Down on the first point, move through the rest, up at the end, over durationMs. */
     suspend fun stroke(points: List<Point>, durationMs: Int)
 
-    suspend fun multi(durationMs: Int, fingers: List<Finger>): Unit =
+    /**
+     * All fingers go down together; each one follows its own stroke for its own duration and
+     * is lifted when that is over. Returns when the longest stroke has finished.
+     */
+    suspend fun multiStrokes(strokes: List<TimedStroke>): Unit =
         throw UnsupportedOperationException(
             "multi-touch needs raw touch mode (root; switch 'Touch' to Auto in the app)"
         )
+
+    /** Presses an Android key code (back, home, ...). */
+    suspend fun key(code: Int): Unit =
+        throw UnsupportedOperationException("key presses need root")
+
+    /** Types text into the focused field. */
+    suspend fun typeText(text: String): Unit =
+        throw UnsupportedOperationException("typing text needs root")
 }
 
 /**
@@ -84,6 +96,14 @@ class ShellTouchInjector : TouchInjector {
                 sh("input touchscreen motionevent UP ${last.x.roundToInt()} ${last.y.roundToInt()}")
             }
         }
+    }
+
+    override suspend fun key(code: Int) = sh("input keyevent $code")
+
+    override suspend fun typeText(text: String) {
+        // `input text` wants %s for spaces; single quotes keep the shell from touching the rest
+        val safe = text.replace("'", "'\\''").replace(" ", "%s")
+        sh("input text '$safe'")
     }
 
     override fun close() {

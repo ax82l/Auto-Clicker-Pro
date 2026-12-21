@@ -30,6 +30,25 @@ object ScreenFrame {
         return (r shl 16) or (g shl 8) or b
     }
 
+    /** Decodes the whole screencap output into a [Frame] (used by image and color search). */
+    fun toFrame(bytes: ByteArray): Frame {
+        require(bytes.size >= 12) { "screencap data is too short" }
+        val w = le32(bytes, 0)
+        val h = le32(bytes, 4)
+        require(w > 0 && h > 0) { "screencap header is invalid" }
+        val header = bytes.size - w * h * 4
+        require(header in 12..64) { "unsupported screencap format (wide color or HDR?)" }
+        val rgb = IntArray(w * h)
+        var o = header
+        for (i in rgb.indices) {
+            rgb[i] = ((bytes[o].toInt() and 0xFF) shl 16) or
+                ((bytes[o + 1].toInt() and 0xFF) shl 8) or
+                (bytes[o + 2].toInt() and 0xFF)
+            o += 4
+        }
+        return Frame(w, h, rgb)
+    }
+
     private fun le32(b: ByteArray, o: Int): Int =
         (b[o].toInt() and 0xFF) or
             ((b[o + 1].toInt() and 0xFF) shl 8) or
@@ -45,8 +64,9 @@ class ShellPixelReader : PixelReader {
     override suspend fun colorAt(x: Int, y: Int): Int =
         withContext(Dispatchers.IO) { ScreenFrame.pixel(frame(), x, y) }
 
+    /** Raw screencap bytes (cached for a moment so several checks in a row stay fast). */
     @Synchronized
-    private fun frame(): ByteArray {
+    fun frame(): ByteArray {
         val now = System.currentTimeMillis()
         cache?.let { if (now - cachedAt < CACHE_MS) return it }
         val p = ProcessBuilder("su", "-c", "screencap").start()

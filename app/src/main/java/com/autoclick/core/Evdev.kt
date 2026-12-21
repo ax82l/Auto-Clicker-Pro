@@ -139,6 +139,22 @@ object Evdev {
         return buf.array()
     }
 
+    /** The inverse of [toRaw]: raw panel coordinates back to screen pixels. */
+    fun fromRaw(rx: Int, ry: Int, s: ScreenInfo, d: TouchDevice): Pair<Int, Int> {
+        val sideways = s.rotation == 1 || s.rotation == 3
+        val pw = (if (sideways) s.height else s.width).toFloat()
+        val ph = (if (sideways) s.width else s.height).toFloat()
+        val px = rx * (pw - 1) / d.maxX
+        val py = ry * (ph - 1) / d.maxY
+        val (x, y) = when (s.rotation) {
+            1 -> py to (pw - 1 - px)
+            2 -> (pw - 1 - px) to (ph - 1 - py)
+            3 -> (ph - 1 - py) to px
+            else -> px to py
+        }
+        return x.roundToInt() to y.roundToInt()
+    }
+
     /**
      * Converts a point in screen pixels (current orientation) to raw panel coordinates.
      * The panel always reports in its natural (portrait) orientation, so rotated

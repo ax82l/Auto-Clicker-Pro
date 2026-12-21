@@ -1,15 +1,26 @@
 package com.autoclick.core
 
 /**
- * Everything needed to draw one gesture: a list of strokes (one per finger) in screen pixels,
- * how long the real gesture takes, and a short description. A stroke with a single point is a
- * stationary touch (tap or hold).
+ * Everything needed to draw one gesture block: a list of strokes (one per finger or letter
+ * stroke) in screen pixels, how long each takes, when each starts, and a short description.
+ * A stroke with a single point is a stationary touch (tap or hold).
  */
-class GesturePreview(val strokes: List<List<Point>>, val durationMs: Int, val label: String)
+class GesturePreview(
+    val strokes: List<List<Point>>,
+    val durationsMs: List<Int>,
+    val startsMs: List<Int>,
+    val label: String
+) {
+    /** Time until the last stroke is done. */
+    val durationMs: Int
+        get() = strokes.indices.maxOfOrNull { startsMs[it] + durationsMs[it] } ?: 0
+}
 
 object GesturePreviews {
     const val SAMPLES = 60
-    const val DEFAULT_TAP_MS = 30
+    const val DEFAULT_TAP_MS = StrokePlanner.DEFAULT_TAP_MS
+
+    private class NotLiteral : Exception()
 
     /** Preview of a single block; null when it is not a gesture or uses $variables. */
     fun ofNode(node: BlockNode): GesturePreview? {
@@ -18,88 +29,41 @@ object GesturePreviews {
         return of(r.commands[0])
     }
 
-    fun of(c: Command): GesturePreview? {
-        return when (c) {
-            is Command.Tap -> {
-                val x = lit(c.x) ?: return null
-                val y = lit(c.y) ?: return null
-                val d = c.durationMs
-                val ms = if (d == null) DEFAULT_TAP_MS else (lit(d) ?: return null)
-                GesturePreview(
-                    listOf(listOf(pt(x, y))), ms,
-                    "tap ($x, $y)" + if (d != null) " for $ms ms" else ""
-                )
-            }
-
-            is Command.Hold -> {
-                val x = lit(c.x) ?: return null
-                val y = lit(c.y) ?: return null
-                val ms = lit(c.durationMs) ?: return null
-                GesturePreview(listOf(listOf(pt(x, y))), ms, "hold ($x, $y) for $ms ms")
-            }
-
-            is Command.Swipe -> {
-                val x1 = lit(c.x1) ?: return null
-                val y1 = lit(c.y1) ?: return null
-                val x2 = lit(c.x2) ?: return null
-                val y2 = lit(c.y2) ?: return null
-                val ms = lit(c.durationMs) ?: return null
-                GesturePreview(
-                    listOf(Curves.line(pt(x1, y1), pt(x2, y2), SAMPLES)), ms,
-                    "swipe ($x1, $y1) to ($x2, $y2) in $ms ms"
-                )
-            }
-
-            is Command.Arc -> {
-                val x1 = lit(c.x1) ?: return null
-                val y1 = lit(c.y1) ?: return null
-                val x2 = lit(c.x2) ?: return null
-                val y2 = lit(c.y2) ?: return null
-                val bend = lit(c.bend) ?: return null
-                val ms = lit(c.durationMs) ?: return null
-                val a = pt(x1, y1)
-                val b = pt(x2, y2)
-                GesturePreview(
-                    listOf(Curves.quadratic(a, Curves.arcControl(a, b, bend), b, SAMPLES)), ms,
-                    "curve ($x1, $y1) to ($x2, $y2), bend $bend% in $ms ms"
-                )
-            }
-
-            is Command.Bezier -> {
-                val x1 = lit(c.x1) ?: return null
-                val y1 = lit(c.y1) ?: return null
-                val cx = lit(c.cx) ?: return null
-                val cy = lit(c.cy) ?: return null
-                val x2 = lit(c.x2) ?: return null
-                val y2 = lit(c.y2) ?: return null
-                val ms = lit(c.durationMs) ?: return null
-                GesturePreview(
-                    listOf(Curves.quadratic(pt(x1, y1), pt(cx, cy), pt(x2, y2), SAMPLES)), ms,
-                    "bezier ($x1, $y1) via ($cx, $cy) to ($x2, $y2) in $ms ms"
-                )
-            }
-
-            is Command.Path -> {
-                val ms = lit(c.durationMs) ?: return null
-                GesturePreview(
-                    listOf(Curves.spline(c.points, SAMPLES)), ms,
-                    "path through ${c.points.size} points in $ms ms"
-                )
-            }
-
-            is Command.Multi -> {
-                val ms = lit(c.durationMs) ?: return null
-                GesturePreview(
-                    c.fingers.map { Curves.line(it.from, it.to, SAMPLES) }, ms,
-                    "${c.fingers.size} fingers in $ms ms"
-                )
-            }
-
-            else -> null
+    fun of(c: Command): GesturePreview? =
+        try {
+            build(c)
+        } catch (e: NotLiteral) {
+            null
+        } catch (e: IllegalArgumentException) {
+            null
         }
+
+    private fun build(c: Command): GesturePreview? {
+        val num: (Num) -> Int = { n -> (n as? Num.Lit)?.value ?: throw NotLiteral() }
+        val strokes = StrokePlanner.planAll(c, null, { SAMPLES }, 0, 0, num) ?: return null
+        if (strokes.isEmpty()) return null
+        return GesturePreview(
+            strokes.map { it.points },
+            strokes.map { it.durationMs },
+            strokes.map { it.startMs },
+            label(c, strokes.size)
+        )
     }
 
-    private fun lit(n: Num): Int? = (n as? Num.Lit)?.value
-
-    private fun pt(x: Int, y: Int) = Point(x.toFloat(), y.toFloat())
+    private fun label(c: Command, strokeCount: Int): String = when (c) {
+        is Command.Tap -> "tap (${c.x}, ${c.y})" + (c.durationMs?.let { " for $it ms" } ?: "")
+        is Command.Hold -> "hold (${c.x}, ${c.y}) for ${c.durationMs} ms"
+        is Command.Swipe -> "swipe (${c.x1}, ${c.y1}) to (${c.x2}, ${c.y2}) in ${c.durationMs} ms"
+        is Command.Arc -> "curve (${c.x1}, ${c.y1}) to (${c.x2}, ${c.y2}), bend ${c.bend}% in ${c.durationMs} ms"
+        is Command.Bezier ->
+            "bezier (${c.x1}, ${c.y1}) via (${c.cx}, ${c.cy}) to (${c.x2}, ${c.y2}) in ${c.durationMs} ms"
+        is Command.Path -> "path through ${c.points.size} points in ${c.durationMs} ms"
+        is Command.Circle -> "circle at (${c.cx}, ${c.cy}) radius ${c.r} in ${c.durationMs} ms"
+        is Command.Rect -> "rectangle at (${c.x}, ${c.y}) ${c.w} x ${c.h} in ${c.durationMs} ms"
+        is Command.Pinch -> "pinch at (${c.cx}, ${c.cy}) radius ${c.r1} to ${c.r2} in ${c.durationMs} ms"
+        is Command.Rotate -> "rotate at (${c.cx}, ${c.cy}) ${c.from} to ${c.to} degrees in ${c.durationMs} ms"
+        is Command.Write -> "write \"${c.text}\" ($strokeCount strokes)"
+        is Command.Multi -> "$strokeCount fingers at once"
+        else -> "gesture"
+    }
 }

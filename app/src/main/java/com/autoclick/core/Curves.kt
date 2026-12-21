@@ -1,5 +1,6 @@
 package com.autoclick.core
 
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
@@ -64,5 +65,56 @@ object Curves {
                 (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
                 (-p0 + 3 * p1 - 3 * p2 + p3) * t3
             )
+    }
+
+    /** Total length of a polyline. */
+    fun length(pts: List<Point>): Float {
+        var total = 0f
+        for (i in 1 until pts.size) {
+            total += hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+        }
+        return total
+    }
+
+    /** Inserts points so no segment is longer than [maxSeg]; the original corners stay. */
+    fun densify(pts: List<Point>, maxSeg: Float): List<Point> {
+        if (pts.size < 2) return pts
+        val out = ArrayList<Point>()
+        out.add(pts[0])
+        for (i in 1 until pts.size) {
+            val a = pts[i - 1]
+            val b = pts[i]
+            val len = hypot(b.x - a.x, b.y - a.y)
+            val parts = max(1, kotlin.math.ceil(len / maxSeg).toInt())
+            for (k in 1..parts) {
+                val t = k / parts.toFloat()
+                out.add(Point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+            }
+        }
+        return out
+    }
+
+    /** [n] points spaced evenly along the polyline (by distance). */
+    fun resample(pts: List<Point>, n: Int): List<Point> {
+        val total = length(pts)
+        if (pts.size < 2 || total <= 0f) return List(n) { pts.first() }
+        val out = ArrayList<Point>(n)
+        var seg = 0
+        var segStart = 0f
+        for (k in 0 until n) {
+            val target = total * k / (n - 1)
+            while (seg < pts.size - 2) {
+                val segLen = hypot(pts[seg + 1].x - pts[seg].x, pts[seg + 1].y - pts[seg].y)
+                if (segStart + segLen >= target) break
+                segStart += segLen
+                seg++
+            }
+            val a = pts[seg]
+            val b = pts[seg + 1]
+            val segLen = hypot(b.x - a.x, b.y - a.y)
+            val t = if (segLen <= 0f) 0f else ((target - segStart) / segLen).coerceIn(0f, 1f)
+            out.add(Point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+        }
+        return out
     }
 }
