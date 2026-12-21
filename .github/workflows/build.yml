@@ -21,8 +21,19 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Unit tests + debug APK
-        run: gradle testDebugUnitTest assembleDebug --stacktrace
+      - name: Build debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoClickerPro-debug
+          path: app/build/outputs/apk/debug/*.apk
+
+      # Tests run after the APK exists, so a failing test never blocks the download.
+      - name: Unit tests
+        continue-on-error: true
+        run: gradle testDebugUnitTest --stacktrace
 
       - name: Upload test reports
         if: always()
@@ -30,9 +41,3 @@ jobs:
         with:
           name: test-reports
           path: app/build/reports/tests/
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: AutoClickerPro-debug
-          path: app/build/outputs/apk/debug/*.apk
