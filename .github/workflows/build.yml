@@ -30,9 +30,9 @@ jobs:
           name: AutoClickerPro-debug
           path: app/build/outputs/apk/debug/*.apk
 
-      # Tests run after the APK exists, so a failing test never blocks the download.
+      # Tests run after the APK is uploaded: a failing test turns the job red but never
+      # blocks the download (so no continue-on-error here).
       - name: Unit tests
-        continue-on-error: true
         run: gradle testDebugUnitTest --stacktrace
 
       - name: Upload test reports
