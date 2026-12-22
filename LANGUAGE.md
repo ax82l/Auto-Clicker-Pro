@@ -9,6 +9,12 @@ rotate cx cy r fromDeg toDeg ms · write "TEXT" x y height ms
 multi [ms] ... end  — any gestures inside run together, each with its own duration, multi waits for the longest
 (`finger x1 y1 x2 y2` lines use the multi ms). Needs Touch: Auto (raw events).
 
+## Precise recordings
+`trace speed N panel maxX maxY screen w h rotation` ... `end`, one event per line:
+`microseconds finger D|M|U rawX rawY` (and `microseconds R rotation` if the screen turned).
+N is a percentage that scales time only. Coordinates are raw panel units, so `jitter` does not apply.
+Needs Touch: Auto. Menu ⋮ → Record mode chooses Precise (default) or Simple (editable taps and swipes).
+
 ## Device
 key back|home|recents|enter|menu|power|volup|voldown|delete|tab|<code> · text "typed text with $var"
 
@@ -27,5 +33,8 @@ After find / findcolor succeed: found_x, found_y hold the match center.
 read name x y w h — OCR, stores the first number found in `name` (-1 if none).
 
 ## App features
-Menu ⋮: Preview whole script · Templates · Capture template · Record touches · Schedules · Run log · Floating panel · Touch mode.
-Floating panel: ▶ run · ⏺ record · 📷 capture template · ⚙ open app · ✥ move · ✕ close.
+Menu ⋮: Preview whole script · Templates · Capture template · Record touches · Schedules · Run log · Floating panel · Touch mode · Record mode.
+Menu ⋮ → Benchmark: graded timing, accuracy and search tests. Run log: levels Off / Normal / Detailed / Diagnostic.
+While a script runs, a percentage and time left (or loop count and elapsed time) is shown.
+Floating panel: run/stop · record · capture template · open app · move · close.
+Fit shows the whole script; press again for 100 %.
