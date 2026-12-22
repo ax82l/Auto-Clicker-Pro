@@ -329,7 +329,7 @@ class RecorderTest {
         }
         val rec = TouchRecorder(device, screen, true)
         rec.feed(bytes, bytes.size)
-        assertEquals("tap 540 1200\nwait 1900\nswipe 300 1500 300 500 400\n", rec.toScript())
+        assertEquals("tap 540 1200 100\nwait 1900\nswipe 300 1500 300 500 400\n", rec.toScript())
     }
 
     @Test
@@ -357,7 +357,7 @@ class RecorderTest {
         }
         val rec = TouchRecorder(device, screen, true)
         rec.feed(bytes, bytes.size)
-        assertEquals("tap 540 1200\n", rec.toScript { x, y -> x < 100 && y < 100 })
+        assertEquals("tap 540 1200 100\n", rec.toScript { x, y -> x < 100 && y < 100 })
     }
 
     @Test
