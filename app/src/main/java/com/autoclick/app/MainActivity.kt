@@ -33,13 +33,17 @@ import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.util.TreeMap
 import com.autoclick.core.BlockCodec
 import com.autoclick.core.BlockNode
 import com.autoclick.core.Command
 import com.autoclick.core.DryRun
+import com.autoclick.core.LogLevel
+import com.autoclick.core.Progress
 import com.autoclick.core.ParseResult
 import com.autoclick.core.Parser
 import com.autoclick.core.Schedule
+import com.autoclick.core.ScriptText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -80,7 +84,15 @@ class MainActivity : Activity() {
     private var nodeAtLine: Map<Int, BlockNode> = emptyMap()
     private val varValues = LinkedHashMap<String, Int>()
     private val logLines = ArrayDeque<String>()
-    private val validateTask = Runnable { validateNow() }
+    private val validateTask = Runnable { validateLater() }
+    private var validation = 0 // newer edits make older background results stale
+    private var latestLine = 0
+    private var linePosted = false
+    private val showLine = Runnable {
+        linePosted = false
+        if (!ScriptRunner.running) return@Runnable
+        if (mode == Mode.BLOCKS) blocks.showRunning(nodeAtLine[latestLine]) else highlight(latestLine)
+    }
 
     private val runnerListener = object : ScriptRunner.Listener {
         override fun onLog(msg: String) {
@@ -94,8 +106,17 @@ class MainActivity : Activity() {
         override fun onLine(line: Int, command: Command) {
             if (!startedHere) return
             ui.post {
-                if (mode == Mode.BLOCKS) blocks.showRunning(nodeAtLine[line]) else highlight(line)
+                // at most about 30 highlight updates a second, always the latest line
+                latestLine = line
+                if (!linePosted) {
+                    linePosted = true
+                    ui.postDelayed(showLine, 33)
+                }
             }
+        }
+
+        override fun onProgress(progress: Progress?) {
+            if (progress != null) ui.post { if (ScriptRunner.running) statusView.text = progress.text() }
         }
 
         override fun onVariable(name: String, value: Int) {
@@ -169,6 +190,8 @@ class MainActivity : Activity() {
         menuBtn = chip("⋮", 18f) {}
         menuBtn.setOnClickListener { showMenu(menuBtn) }
         val addBtn = chip("+", 18f) { onAddPressed() }
+        iconOnly(menuBtn, "list", "Menu")
+        iconOnly(addBtn, "add", "Add block")
         top.addView(menuBtn)
         top.addView(addBtn)
 
@@ -270,6 +293,22 @@ class MainActivity : Activity() {
         return b
     }
 
+    private fun iconOnly(b: Button, icon: String, description: String) {
+        val d = Icons.get(this, icon, 24) ?: return
+        b.text = ""
+        b.contentDescription = description
+        b.setCompoundDrawablesRelativeWithIntrinsicBounds(d, null, null, null)
+    }
+
+    private fun showRunButton(on: Boolean) {
+        val d = Icons.get(this, if (on) "stop" else "play", 24)
+        runBtn.text = when {
+            d != null -> if (on) "Stop" else "Run"
+            else -> if (on) "⏹ Stop" else "▶ Run"
+        }
+        runBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(d, null, null, null)
+    }
+
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
@@ -313,6 +352,15 @@ class MainActivity : Activity() {
             13,
             if (store.compatMode) "Touch mode: Compat (switch to Auto)" else "Touch mode: Auto (switch to Compat)"
         )
+        item(14, if (store.preciseRecord) "Record mode: Precise" else "Record mode: Simple")
+        val icons = mapOf(
+            1 to "add_file", 2 to "save", 3 to "folder", 4 to "modify_rename", 5 to "delete",
+            6 to "show", 7 to "image_file", 8 to "camera", 9 to "record", 10 to "schedule",
+            11 to "terminal", 12 to "pin", 13 to "switch"
+        )
+        item(15, "Benchmark…")
+        p.setForceShowIcon(true)
+        for ((id, icon) in icons) Icons.get(this, icon, 24)?.let { p.menu.findItem(id).icon = it }
         p.setOnMenuItemClickListener { it ->
             when (it.itemId) {
                 1 -> newScript()
@@ -328,6 +376,11 @@ class MainActivity : Activity() {
                 11 -> logDialog()
                 12 -> toggleOverlay()
                 13 -> toggleTouchMode()
+                15 -> if (!busy()) startActivity(Intent(this, BenchmarkActivity::class.java))
+                14 -> {
+                    store.preciseRecord = !store.preciseRecord
+                    toast(if (store.preciseRecord) "Recording keeps exact timing" else "Recording makes editable blocks")
+                }
             }
             true
         }
@@ -442,10 +495,10 @@ class MainActivity : Activity() {
     private fun recordHint() {
         if (busy()) return
         if (OverlayService.running) {
-            toast("Use ⏺ on the floating panel: press it, touch the screen, press ⏹")
+            toast("Use the record button on the floating panel, then press stop")
             moveTaskToBack(true)
         } else {
-            toast("Turning the floating panel on. Use its ⏺ button to record.")
+            toast("Turning the floating panel on. Use its record button.")
             toggleOverlay()
         }
     }
@@ -599,26 +652,58 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------
 
     private fun logDialog() {
-        val text = RunLog.read(this).ifBlank { "(the log is empty)" }
-        val shown = text.takeLast(20_000)
+        val text = RunLog.read(this)
         val tv = TextView(this)
         tv.typeface = Typeface.MONOSPACE
         tv.textSize = 11f
         tv.setPadding(dp(12), dp(8), dp(12), dp(8))
-        tv.text = shown
         val sv = ScrollView(this)
         sv.addView(tv)
+
+        val filters = listOf<Pair<String, (String) -> Boolean>>(
+            "All" to { _ -> true },
+            "Errors" to { l -> "✖" in l },
+            "Commands" to { l -> "]   L" !in l },
+            "Details" to { l -> "]   L" in l }
+        )
+        var filter = 0
+        fun show() {
+            tv.text = text.lines().filter(filters[filter].second).joinToString("\n")
+                .takeLast(20_000).ifBlank { "(nothing to show)" }
+            sv.post { sv.fullScroll(View.FOCUS_DOWN) }
+        }
+
+        lateinit var levelBtn: Button
+        levelBtn = chip("Level: ${store.logLevel}", 12f) {
+            val next = LogLevel.values()[(store.logLevel.ordinal + 1) % LogLevel.values().size]
+            store.logLevel = next
+            levelBtn.text = "Level: $next"
+        }
+        lateinit var filterBtn: Button
+        filterBtn = chip("Show: All", 12f) {
+            filter = (filter + 1) % filters.size
+            filterBtn.text = "Show: ${filters[filter].first}"
+            show()
+        }
+        val bar = LinearLayout(this)
+        bar.addView(levelBtn)
+        bar.addView(filterBtn)
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.addView(bar)
+        box.addView(sv)
+        show()
+
         AlertDialog.Builder(this)
-            .setTitle("Run log (last runs)")
-            .setView(sv)
+            .setTitle("Run log (level applies to the next run)")
+            .setView(box)
             .setPositiveButton("Close", null)
-            .setNeutralButton("Copy") { _, _ -> copy(text) }
+            .setNeutralButton("Copy") { _, _ -> copy(text.takeLast(100_000)) }
             .setNegativeButton("Clear") { _, _ ->
                 RunLog.clear(this)
                 toast("Log cleared")
             }
             .show()
-        sv.post { sv.fullScroll(View.FOCUS_DOWN) }
     }
 
     // ------------------------------------------------------------------
@@ -741,20 +826,29 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------
 
     private fun validateNow(): ParseResult {
+        validation++
+        val rendered = if (mode == Mode.BLOCKS) BlockCodec.toScript(blocks.model) else null
+        val result = Parser.parse(rendered?.text ?: editor.text.toString())
+        showValidation(rendered, result)
+        return result
+    }
+
+    private fun validateLater() {
+        val seq = ++validation
         val rendered = if (mode == Mode.BLOCKS) BlockCodec.toScript(blocks.model) else null
         val source = rendered?.text ?: editor.text.toString()
-        val result = Parser.parse(source)
+        scope.launch {
+            val result = Parser.parse(source)
+            ui.post { if (seq == validation) showValidation(rendered, result) }
+        }
+    }
 
+    private fun showValidation(rendered: ScriptText?, result: ParseResult) {
         if (rendered != null) {
             // Mark the block each error belongs to (the nearest block header above its line).
-            val bad = HashSet<BlockNode>()
-            for (e in result.errors) {
-                val owner = rendered.lineOf.entries
-                    .filter { it.value <= e.line }
-                    .maxByOrNull { it.value }
-                if (owner != null) bad.add(owner.key)
-            }
-            blocks.showErrors(bad)
+            val byLine = TreeMap<Int, BlockNode>()
+            for ((node, line) in rendered.lineOf) byLine[line] = node
+            blocks.showErrors(result.errors.mapNotNull { byLine.floorEntry(it.line)?.value }.toSet())
         } else {
             markEditorErrors(result)
         }
@@ -771,7 +865,6 @@ class MainActivity : Activity() {
                     if (result.errors.size > 1) "  (+${result.errors.size - 1} more)" else ""
             }
         }
-        return result
     }
 
     private fun markEditorErrors(result: ParseResult) {
@@ -854,7 +947,7 @@ class MainActivity : Activity() {
     }
 
     private fun setRunningUi(on: Boolean) {
-        runBtn.text = if (on) "⏹ Stop" else "▶ Run"
+        showRunButton(on)
         editor.isEnabled = !on
         blocks.locked = on
         if (on) {
@@ -878,7 +971,7 @@ class MainActivity : Activity() {
         while (logLines.size > 200) logLines.removeFirst()
         logView.text = logLines.joinToString("\n")
         logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
-        if (ScriptRunner.running) statusView.text = msg
+        if (ScriptRunner.running && msg.startsWith("▶")) statusView.text = msg
     }
 
     private companion object {

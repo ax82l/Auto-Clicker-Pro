@@ -15,6 +15,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -81,7 +82,10 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
         plp.setMargins(dp(4), dp(4), 0, dp(60))
         addView(palette, plp)
 
-        trash.text = "🗑  Drop here to delete"
+        val bin = Icons.get(context, "delete", 24)
+        trash.text = if (bin != null) "Drop here to delete" else "🗑  Drop here to delete"
+        trash.setCompoundDrawablesRelativeWithIntrinsicBounds(bin, null, null, null)
+        trash.setPadding(dp(16), 0, dp(16), 0)
         trash.setTextColor(Color.WHITE)
         trash.gravity = Gravity.CENTER
         trash.setBackgroundColor(TRASH_IDLE)
@@ -126,16 +130,26 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
         }
         addView(trash, FrameLayout.LayoutParams(MATCH, dp(52), Gravity.BOTTOM))
 
-        val reset = TextView(context)
-        reset.text = "⤢"
-        reset.textSize = 20f
-        reset.setTextColor(Color.WHITE)
-        reset.gravity = Gravity.CENTER
-        reset.background = rounded(0xAA000000.toInt(), 20)
-        reset.setOnClickListener { zoom.reset() }
+        val icon = Icons.get(context, "fit", 24)
+        val fit: View = if (icon != null) {
+            ImageView(context).apply {
+                setImageDrawable(icon)
+                scaleType = ImageView.ScaleType.CENTER
+            }
+        } else {
+            TextView(context).apply {
+                text = "⤢"
+                textSize = 20f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+            }
+        }
+        fit.contentDescription = "Fit"
+        fit.background = rounded(0xAA000000.toInt(), 20)
+        fit.setOnClickListener { zoom.toggleFit() }
         val rlp = FrameLayout.LayoutParams(dp(40), dp(40), Gravity.BOTTOM or Gravity.END)
         rlp.setMargins(0, 0, dp(10), dp(60))
-        addView(reset, rlp)
+        addView(fit, rlp)
 
         render()
     }
@@ -148,6 +162,7 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
         roots.clear()
         roots.addAll(nodes)
         render()
+        post { zoom.fit(animate = false) }
     }
 
     fun togglePalette() {
@@ -156,15 +171,19 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
 
     /** Outlines the block that is executing right now (null clears it). */
     fun showRunning(node: BlockNode?) {
+        val old = runningNode
+        if (old === node) return
         runningNode = node
-        applyStrokes()
+        old?.let { stroke(it) }
+        node?.let { stroke(it) }
         if (node != null) nodeViews[node]?.let { zoom.reveal(it) }
     }
 
     /** Outlines blocks that have errors in red. */
     fun showErrors(nodes: Set<BlockNode>) {
+        val changed = (errorNodes - nodes) + (nodes - errorNodes)
         errorNodes = nodes
-        applyStrokes()
+        changed.forEach { stroke(it) }
     }
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean =
@@ -186,7 +205,7 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
             h.setTextColor(cat.color)
             h.setPadding(dp(4), dp(8), 0, dp(4))
             col.addView(h)
-            for (k in BlockKind.values().filter { it.category == cat }) col.addView(pill(k))
+            for (k in BlockKind.values().filter { it.category == cat && it.shape != Shape.DATA }) col.addView(pill(k))
         }
         palette.addView(col)
         palette.background = rounded(0xF2202020.toInt(), 12)
@@ -241,6 +260,7 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
         nodeViews.clear()
         thumbs.clear()
         renderList(roots, workspace)
+        zoom.extraWidth = dp(28) * depth(roots)
         applyStrokes()
     }
 
@@ -322,7 +342,7 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
         for (i in parts.indices) {
             val text = parts[i].trim()
             if (text.isNotEmpty()) flow.addView(label(text))
-            if (i < node.fields.size) {
+            if (i < parts.size - 1 && i < node.fields.size) {
                 if (node.kind == BlockKind.IFPIXEL && i == 2) {
                     val swatch = View(context)
                     swatch.layoutParams = ViewGroup.LayoutParams(dp(24), dp(24))
@@ -375,8 +395,19 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
                 box.addView(inner(node.elseChildren))
             }
             Shape.STACK -> {}
+            Shape.DATA -> box.addView(label(summary(node)))
         }
         return box
+    }
+
+    /** A recording is shown as one line, never as thousands of fields. */
+    private fun summary(node: BlockNode): String {
+        val events = node.lines.map { it.trim().split(" ") }.filter { it.size == 5 }
+        val seconds = (node.lines.lastOrNull()?.trim()?.substringBefore(' ')?.toLongOrNull() ?: 0L) / 1_000_000.0
+        val fingers = events.map { it[1] }.toSet().size
+        val rotation = node.fields.getOrNull(1)?.substringAfterLast(' ')?.toIntOrNull() ?: 0
+        val way = if (rotation % 2 == 0) "portrait" else "landscape"
+        return "${events.size} events · ${"%.1f".format(seconds)} s · $fingers finger(s) · $way"
     }
 
     private fun inner(list: MutableList<BlockNode>): View {
@@ -417,7 +448,7 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
         }
         e.addTextChangedListener(afterText { s ->
             node.fields[index] = s
-            refreshThumbs()
+            refreshThumbs(node)
             onText?.invoke(s)
             changed()
         })
@@ -445,7 +476,7 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
         e.addTextChangedListener(afterText { s ->
             node.lines.clear()
             node.lines.addAll(s.split("\n"))
-            refreshThumbs()
+            refreshThumbs(node)
             changed()
         })
         return e
@@ -520,22 +551,50 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
     // ------------------------------------------------------------------
 
     private fun applyStrokes() {
-        for ((node, view) in nodeViews) {
-            val g = view.background as? GradientDrawable ?: continue
-            when {
-                node === runningNode -> g.setStroke(dp(3), Color.WHITE)
-                node in errorNodes -> g.setStroke(dp(3), 0xFFFF1744.toInt())
-                else -> g.setStroke(0, 0)
-            }
+        nodeViews.keys.forEach { stroke(it) }
+    }
+
+    private fun stroke(node: BlockNode) {
+        val g = nodeViews[node]?.background as? GradientDrawable ?: return
+        when {
+            node === runningNode -> g.setStroke(dp(3), Color.WHITE)
+            node in errorNodes -> g.setStroke(dp(3), 0xFFFF1744.toInt())
+            else -> g.setStroke(0, 0)
         }
     }
+
+    /** Extra width for deep nesting, so inner blocks are not squeezed. */
+    private fun depth(list: List<BlockNode>): Int =
+        list.maxOfOrNull { n ->
+            val inner = maxOf(depth(n.children), depth(n.elseChildren))
+            if (n.children.isEmpty() && n.elseChildren.isEmpty()) 0 else inner + 1
+        } ?: 0
 
     private fun changed() {
         onChanged?.invoke()
     }
 
-    private fun refreshThumbs() {
-        for (t in thumbs.values) t.refresh()
+    private val dirtyThumbs = HashSet<BlockNode>()
+    private val thumbTask = Runnable {
+        for (n in dirtyThumbs) thumbs[n]?.refresh()
+        dirtyThumbs.clear()
+    }
+
+    private fun refreshThumbs(changed: BlockNode) {
+        pathTo(roots, changed, dirtyThumbs)
+        removeCallbacks(thumbTask)
+        postDelayed(thumbTask, 100)
+    }
+
+    /** Adds [target] and every block that contains it to [out]. */
+    private fun pathTo(list: List<BlockNode>, target: BlockNode, out: MutableSet<BlockNode>): Boolean {
+        for (n in list) {
+            if (n === target || pathTo(n.children, target, out) || pathTo(n.elseChildren, target, out)) {
+                out.add(n)
+                return true
+            }
+        }
+        return false
     }
 
     private fun dp(v: Int) = (v * density).toInt()
@@ -562,6 +621,9 @@ class BlockEditorView(context: Context) : FrameLayout(context) {
 /** Lays children out left to right and wraps to a new row when the width runs out. */
 class FlowLayout(context: Context) : ViewGroup(context) {
     private val gap = (6 * resources.displayMetrics.density).toInt()
+
+    private var cachedRows: List<List<View>> = emptyList()
+    private var cachedWidth = -1
 
     private fun rows(maxW: Int): List<List<View>> {
         val rows = ArrayList<List<View>>()
@@ -595,7 +657,9 @@ class FlowLayout(context: Context) : ViewGroup(context) {
             }
         }
         var h = 0
-        for ((idx, row) in rows(maxW).withIndex()) {
+        cachedRows = rows(maxW) // children were just measured, so always recompute here
+        cachedWidth = maxW
+        for ((idx, row) in cachedRows.withIndex()) {
             h += row.maxOf { it.measuredHeight }
             if (idx > 0) h += gap
         }
@@ -605,7 +669,7 @@ class FlowLayout(context: Context) : ViewGroup(context) {
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         val maxW = r - l - paddingLeft - paddingRight
         var y = paddingTop
-        for (row in rows(maxW)) {
+        for (row in if (maxW == cachedWidth) cachedRows else rows(maxW)) {
             val rowH = row.maxOf { it.measuredHeight }
             var x = paddingLeft
             for (c in row) {

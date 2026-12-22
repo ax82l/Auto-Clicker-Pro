@@ -3,7 +3,9 @@ package com.autoclick.app
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import com.autoclick.core.Detail
 import com.autoclick.core.Frame
+import com.autoclick.core.RunTrace
 import com.autoclick.core.ImageFinder
 import com.autoclick.core.ScreenFrame
 import com.autoclick.core.ShellPixelReader
@@ -13,6 +15,8 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -84,7 +88,8 @@ object Screenshots {
 /** Image search, color search and OCR on top of a root screenshot. */
 class AndroidVision(
     private val ctx: Context,
-    private val screen: ShellPixelReader
+    private val screen: ShellPixelReader,
+    private val trace: RunTrace? = null
 ) : ImageFinder, TextReader {
 
     private suspend fun frame(): Frame =
@@ -93,13 +98,33 @@ class AndroidVision(
     override suspend fun findImage(name: String, minPercent: Int, area: IntArray?): Pair<Int, Int>? {
         val tpl = TemplateStore.load(ctx, name)
             ?: throw IllegalArgumentException("template '$name' not found (capture it from the menu)")
-        val f = frame()
-        return withContext(Dispatchers.Default) { TemplateMatcher.find(f, tpl, minPercent, area) }
+        val job = currentCoroutineContext()
+        return withContext(Dispatchers.IO) {
+            val t0 = System.nanoTime()
+            val bytes = screen.frame { job.ensureActive() }
+            val t1 = System.nanoTime()
+            val (f, x, y) = ScreenFrame.toFrame(bytes, area) ?: return@withContext null
+            val t2 = System.nanoTime()
+            val hit = TemplateMatcher.find(f, tpl, minPercent, null) { job.ensureActive() }
+                ?.let { (it.first + x) to (it.second + y) }
+            val t3 = System.nanoTime()
+            trace?.detail(0, Detail {
+                "find \"$name\" ${tpl.width}x${tpl.height} sim$minPercent -> ${hit ?: "not found"} | " +
+                    "acquire ${(t1 - t0) / 1_000_000} ms convert ${(t2 - t1) / 1_000_000} ms " +
+                    "match ${(t3 - t2) / 1_000_000} ms total ${(t3 - t0) / 1_000_000} ms" +
+                    if (area == null) " (tip: add 'area x y w h')" else ""
+            })
+            hit
+        }
     }
 
     override suspend fun findColor(rgb: Int, tolerance: Int, area: IntArray?): Pair<Int, Int>? {
-        val f = frame()
-        return withContext(Dispatchers.Default) { TemplateMatcher.findColor(f, rgb, tolerance, area) }
+        val job = currentCoroutineContext()
+        return withContext(Dispatchers.IO) {
+            val (f, x, y) = ScreenFrame.toFrame(screen.frame { job.ensureActive() }, area)
+                ?: return@withContext null
+            TemplateMatcher.findColor(f, rgb, tolerance, null)?.let { (it.first + x) to (it.second + y) }
+        }
     }
 
     private val recognizer by lazy {

@@ -117,7 +117,9 @@ class RunService : Service() {
         startAsForeground()
         val name = intent?.getStringExtra("script")
         val text = if (name != null) ScriptStore(applicationContext).read(name) else null
-        if (text == null || ScriptRunner.running) {
+        // another run is in progress and this service may be hosting it: leave it alone
+        if (ScriptRunner.running) return START_NOT_STICKY
+        if (text == null) {
             stopSelf()
             return START_NOT_STICKY
         }

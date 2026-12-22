@@ -4,9 +4,21 @@ import android.content.Context
 import android.hardware.display.DisplayManager
 import android.util.DisplayMetrics
 import android.view.Display
+import android.os.SystemClock
 import com.autoclick.core.Command
+import com.autoclick.core.Detail
+import com.autoclick.core.Estimate
+import com.autoclick.core.GestureRecord
+import com.autoclick.core.LogLevel
+import com.autoclick.core.Progress
+import com.autoclick.core.ProgressTracker
+import com.autoclick.core.RunTrace
+import com.autoclick.core.TracingInjector
+import com.autoclick.core.describe
 import com.autoclick.core.Engine
 import com.autoclick.core.EngineListener
+import com.autoclick.core.KernelAbi
+import com.autoclick.core.SourceLine
 import com.autoclick.core.Parser
 import com.autoclick.core.RawTouchInjector
 import com.autoclick.core.ScreenInfo
@@ -20,6 +32,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.CopyOnWriteArrayList
 
 object ScreenUtil {
@@ -46,7 +59,17 @@ object ScriptRunner {
         fun onState(running: Boolean) {}
         fun onLine(line: Int, command: Command) {}
         fun onVariable(name: String, value: Int) {}
+        fun onProgress(progress: Progress?) {}
     }
+
+    /** Set by the benchmark to receive timings; null otherwise. */
+    @Volatile var benchTrace: RunTrace? = null
+    @Volatile private var level = LogLevel.NORMAL
+    @Volatile private var tracker: ProgressTracker? = null
+    @Volatile private var currentLine = 0
+    private var progressJob: Job? = null
+    private var scriptKey = ""
+
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val pixels = ShellPixelReader()
@@ -78,6 +101,10 @@ object ScriptRunner {
         val appCtx = context.applicationContext
         app = appCtx
         if (running) return false
+        if (RecordController.recording) {
+            log("✖ Stop the recording first")
+            return false
+        }
         val parsed = Parser.parse(source)
         if (!parsed.ok) {
             val e = parsed.errors.first()
@@ -91,6 +118,9 @@ object ScriptRunner {
 
         val store = ScriptStore(appCtx)
         val compat = store.compatMode
+        level = store.logLevel
+        scriptKey = store.currentName
+        val factor = store.timeFactor(scriptKey)
         sourceLines = source.lines()
         setRunning(true)
         RunLog.append(appCtx, "---- run started ----")
@@ -99,6 +129,8 @@ object ScriptRunner {
                 log("▶ Starting in $s… switch to the target app")
                 delay(1000)
             }
+            // off the engine thread; a script that takes too long to simulate counts as unknown
+            val estimate = withTimeoutOrNull(1000) { Estimate.of(parsed.commands) }
             val inj = try {
                 injector ?: createInjector(appCtx, compat).also { injector = it }
             } catch (e: CancellationException) {
@@ -109,17 +141,48 @@ object ScriptRunner {
                 setRunning(false)
                 return@launch
             }
-            val vision = AndroidVision(appCtx, pixels)
+            val trace = activeTrace(appCtx)
+            val vision = AndroidVision(appCtx, pixels, trace)
             val eng = Engine(
-                inj, engineListener, pixels,
+                if (trace != null) TracingInjector(inj, trace) { currentLine } else inj,
+                engineListener, pixels,
                 resolver = { name -> store.read(name) },
                 finder = vision,
-                textReader = vision
+                textReader = vision,
+                trace = trace
             )
             engine = eng
+            val t = ProgressTracker(factor) { SystemClock.elapsedRealtime() }
+            t.use(estimate)
+            tracker = t
+            progressJob = scope.launch {
+                while (true) {
+                    delay(250)
+                    val p = t.snapshot()
+                    for (l in listeners) l.onProgress(p)
+                }
+            }
             eng.start(scope, parsed.commands)
         }
         return true
+    }
+
+    private fun activeTrace(ctx: Context): RunTrace? {
+        val bench = benchTrace
+        val detailed = level >= LogLevel.DETAILED
+        if (bench == null && !detailed) return null
+        val points = level == LogLevel.DIAGNOSTIC
+        return object : RunTrace {
+            override fun detail(line: Int, text: Any) {
+                if (detailed) RunLog.append(ctx, Detail { "  L$line $text" })
+                bench?.detail(line, text)
+            }
+
+            override fun gesture(record: GestureRecord) {
+                if (detailed) RunLog.append(ctx, Detail { "  " + record.describe(points) })
+                bench?.gesture(record)
+            }
+        }
     }
 
     fun stop() {
@@ -142,7 +205,7 @@ object ScriptRunner {
 
     private suspend fun createInjector(ctx: Context, compat: Boolean): TouchInjector {
         if (!compat) {
-            val raw = RawTouchInjector.open(android.os.Process.is64Bit()) { ScreenUtil.info(ctx) }
+            val raw = RawTouchInjector.open(KernelAbi.is64Bit(android.os.Process.is64Bit())) { ScreenUtil.info(ctx) }
             if (raw != null) {
                 log("Touch: raw events (${raw.device.path})")
                 return raw
@@ -161,20 +224,22 @@ object ScriptRunner {
         override fun onStarted() = log("▶ Started")
 
         override fun onLine(line: Int, command: Command) {
-            val ctx = app
-            if (ctx != null) {
-                val text = sourceLines.getOrNull(line - 1)?.trim() ?: ""
-                RunLog.append(ctx, "L$line: $text") // the file gets every command, the screen log does not
-            }
+            currentLine = line
+            tracker?.onLine(line)
+            // the file gets every command, the screen log does not; formatted off this thread
+            if (level != LogLevel.OFF) app?.let { RunLog.append(it, SourceLine(sourceLines, line)) }
             for (l in listeners) l.onLine(line, command)
         }
 
         override fun onLoopIteration(line: Int, iteration: Int, total: Int) {
+            tracker?.loop = iteration
             // Tight loops would flood the screen log, so only report some iterations.
             if (iteration == 1 || iteration % 25 == 0) {
                 log("↻ Line $line: loop $iteration" + if (total > 0) " / $total" else "")
             }
         }
+
+        override fun onInfo(line: Int, message: String) = log("Line $line: $message")
 
         override fun onVariable(name: String, value: Int) {
             for (l in listeners) l.onVariable(name, value)
@@ -189,6 +254,11 @@ object ScriptRunner {
 
         override fun onFinished(completed: Boolean) {
             log(if (completed) "✔ Finished" else "■ Stopped")
+            progressJob?.cancel()
+            val factor = if (completed) tracker?.measuredFactor() else null
+            if (factor != null) app?.let { ScriptStore(it).setTimeFactor(scriptKey, factor) }
+            tracker = null
+            for (l in listeners) l.onProgress(null)
             setRunning(false)
         }
     }
@@ -199,7 +269,7 @@ object ScriptRunner {
     }
 
     private fun log(msg: String) {
-        app?.let { RunLog.append(it, msg) }
+        if (level != LogLevel.OFF || msg.startsWith("✖")) app?.let { RunLog.append(it, msg) }
         for (l in listeners) l.onLog(msg)
     }
 }

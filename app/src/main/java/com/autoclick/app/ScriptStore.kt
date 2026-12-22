@@ -1,6 +1,7 @@
 package com.autoclick.app
 
 import android.content.Context
+import com.autoclick.core.LogLevel
 import java.io.File
 
 /** Saved scripts live as plain .acs text files inside the app's private storage. */
@@ -28,6 +29,26 @@ class ScriptStore(context: Context) {
         set(value) {
             prefs.edit().putBoolean("compat", value).apply()
         }
+
+    /** Precise recordings keep every event; off = editable taps and swipes. */
+    var preciseRecord: Boolean
+        get() = prefs.getBoolean("precise_record", true)
+        set(value) {
+            prefs.edit().putBoolean("precise_record", value).apply()
+        }
+
+    var logLevel: LogLevel
+        get() = LogLevel.values().getOrElse(prefs.getInt("log_level", 1)) { LogLevel.NORMAL }
+        set(value) {
+            prefs.edit().putInt("log_level", value.ordinal).apply()
+        }
+
+    /** Real / simulated time of the last complete run, used for the time estimate. */
+    fun timeFactor(name: String): Double = prefs.getFloat("factor:$name", 1f).toDouble()
+
+    fun setTimeFactor(name: String, value: Double) {
+        prefs.edit().putFloat("factor:$name", value.toFloat()).apply()
+    }
 
     fun names(): List<String> =
         dir.listFiles()

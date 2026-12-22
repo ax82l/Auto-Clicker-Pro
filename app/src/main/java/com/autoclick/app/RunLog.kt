@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import com.autoclick.core.AsyncLogger
+import com.autoclick.core.LogSink
 import java.io.BufferedWriter
 import java.io.File
 import java.io.FileWriter
@@ -13,49 +15,60 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** A plain text log of every run: each executed command with its time, and every error. */
+/** A plain text log of every run, written by a background thread. */
 object RunLog {
-    private const val MAX_BYTES = 256 * 1024
-    private val format = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    private const val MAX_BYTES = 1024 * 1024
+    private val lock = Any()
     private var writer: BufferedWriter? = null
     private var written = 0
+    @Volatile private var target: File? = null
 
-    private fun file(ctx: Context) = File(ctx.filesDir, "run.log")
+    private val sink = object : LogSink {
+        private val format = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
-    @Synchronized
-    fun append(ctx: Context, msg: String) {
-        val f = file(ctx)
-        var w = writer
-        if (w == null || written > 200) {
-            written = 0
-            if (f.length() > MAX_BYTES) {
+        override fun write(timeMs: Long, text: String) {
+            synchronized(lock) {
+            val f = target ?: return
+            var w = writer
+            if (w == null || written > 200) {
+                written = 0
                 w?.close()
-                val tail = f.readText().takeLast(MAX_BYTES / 2)
-                f.writeText(tail)
-                w = null
-            }
-            if (w == null) {
+                if (f.length() > MAX_BYTES) f.writeText(f.readText().takeLast(MAX_BYTES / 2))
                 w = BufferedWriter(FileWriter(f, true))
                 writer = w
             }
+            w.write("[${format.format(Date(timeMs))}] $text\n")
+            written++
+            }
         }
-        w.write("[${format.format(Date())}] $msg\n")
-        w.flush()
-        written++
+
+        override fun flush() {
+            synchronized(lock) { writer?.flush() }
+        }
     }
 
-    @Synchronized
+    private val logger = AsyncLogger(sink)
+
+    private fun file(ctx: Context) = File(ctx.filesDir, "run.log")
+
+    fun append(ctx: Context, msg: Any) {
+        if (target == null) target = file(ctx)
+        logger.log(msg)
+    }
+
     fun read(ctx: Context): String {
-        writer?.flush()
+        logger.flush()
         val f = file(ctx)
-        return if (f.exists()) f.readText() else ""
+        return synchronized(lock) { if (f.exists()) f.readText() else "" }
     }
 
-    @Synchronized
     fun clear(ctx: Context) {
-        writer?.close()
-        writer = null
-        file(ctx).delete()
+        logger.flush()
+        synchronized(lock) {
+            writer?.close()
+            writer = null
+            file(ctx).delete()
+        }
     }
 }
 

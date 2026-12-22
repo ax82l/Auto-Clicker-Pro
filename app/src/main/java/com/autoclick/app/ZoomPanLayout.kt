@@ -1,5 +1,6 @@
 package com.autoclick.app
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -50,6 +51,59 @@ class ZoomPanLayout(context: Context) : ViewGroup(context) {
         clampAndApply()
     }
 
+    /** Width added to the content beyond the screen (deeply nested blocks). */
+    var extraWidth = 0
+        set(value) {
+            if (field != value) {
+                field = value
+                requestLayout()
+            }
+        }
+
+    private var fitted = false
+    private var animator: ValueAnimator? = null
+
+    /** Shows everything; a second press goes back to 100 % at the top left. */
+    fun toggleFit() {
+        if (fitted) animateTo(1f, 0f, 0f, false) else fit(animate = true)
+    }
+
+    fun fit(animate: Boolean) {
+        val c = content ?: return
+        if (c.width == 0 || c.height == 0 || width == 0) return
+        val margin = 12 * density
+        val s = minOf(1f, (width - 2 * margin) / c.width, (height - 2 * margin) / c.height)
+            .coerceAtLeast(MIN_SCALE)
+        val x = (width - c.width * s) / 2
+        val y = maxOf(0f, (height - c.height * s) / 2).coerceAtMost(margin)
+        if (animate) animateTo(s, x, y, true) else {
+            scale = s
+            tx = x
+            ty = y
+            fitted = true
+            clampAndApply()
+        }
+    }
+
+    private fun animateTo(s: Float, x: Float, y: Float, fit: Boolean) {
+        animator?.cancel()
+        val s0 = scale
+        val x0 = tx
+        val y0 = ty
+        fitted = fit
+        animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 200
+            addUpdateListener {
+                val f = it.animatedValue as Float
+                scale = s0 + (s - s0) * f
+                tx = x0 + (x - x0) * f
+                ty = y0 + (y - y0) * f
+                clampAndApply()
+            }
+            start()
+        }
+    }
+
     fun reset() {
         scale = 1f
         tx = 0f
@@ -86,7 +140,7 @@ class ZoomPanLayout(context: Context) : ViewGroup(context) {
         val h = MeasureSpec.getSize(heightSpec)
         // The content may be taller than the screen, so give it unlimited height.
         content?.measure(
-            MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(w + extraWidth, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
         )
         setMeasuredDimension(w, h)
@@ -101,6 +155,7 @@ class ZoomPanLayout(context: Context) : ViewGroup(context) {
     private fun zoomAround(factor: Float, fx: Float, fy: Float) {
         val newScale = (scale * factor).coerceIn(MIN_SCALE, MAX_SCALE)
         val k = newScale / scale
+        fitted = false
         tx = fx - (fx - tx) * k
         ty = fy - (fy - ty) * k
         scale = newScale
@@ -109,13 +164,11 @@ class ZoomPanLayout(context: Context) : ViewGroup(context) {
 
     private fun clampAndApply() {
         val c = content ?: return
-        val slack = 80 * density
+        // a whole screen of free room in every direction
         val cw = c.width * scale
         val ch = c.height * scale
-        val minTx = min(0f, width - cw) - slack
-        val minTy = min(0f, height - ch - 120 * density) - slack
-        tx = tx.coerceIn(minTx, slack)
-        ty = ty.coerceIn(minTy, slack)
+        tx = tx.coerceIn(min(0f, width - cw) - width, width.toFloat())
+        ty = ty.coerceIn(min(0f, height - ch) - height, height.toFloat())
         c.pivotX = 0f
         c.pivotY = 0f
         c.scaleX = scale
@@ -136,6 +189,7 @@ class ZoomPanLayout(context: Context) : ViewGroup(context) {
                 lastX = ev.x
                 lastY = ev.y
                 panning = false
+                animator?.cancel()
             }
             MotionEvent.ACTION_POINTER_DOWN -> return true // pinch
             MotionEvent.ACTION_MOVE -> {
@@ -177,7 +231,7 @@ class ZoomPanLayout(context: Context) : ViewGroup(context) {
     }
 
     private companion object {
-        const val MIN_SCALE = 0.4f
+        const val MIN_SCALE = 0.1f
         const val MAX_SCALE = 2.2f
     }
 }

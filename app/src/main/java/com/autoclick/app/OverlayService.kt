@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -21,9 +22,11 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import com.autoclick.core.Progress
 
 /**
  * The floating panel:
@@ -36,13 +39,22 @@ class OverlayService : Service() {
 
     private lateinit var wm: WindowManager
     private var panel: View? = null
-    private var playBtn: TextView? = null
-    private var recBtn: TextView? = null
+    private var playBtn: View? = null
+    private var recBtn: View? = null
+    private var shotBtn: View? = null
+    private var gearBtn: View? = null
+    private var panelParams: WindowManager.LayoutParams? = null
+    private var recordStartRect: Rect? = null
+    private var strip: TextView? = null
     private val ui = Handler(Looper.getMainLooper())
 
     private val runnerListener = object : ScriptRunner.Listener {
         override fun onState(running: Boolean) {
-            ui.post { playBtn?.text = if (running) "⏹" else "▶" }
+            ui.post { refresh() }
+        }
+
+        override fun onProgress(progress: Progress?) {
+            ui.post { showProgress(progress) }
         }
 
         override fun onLog(msg: String) {
@@ -65,13 +77,13 @@ class OverlayService : Service() {
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         buildPanel()
         ScriptRunner.addListener(runnerListener)
-        playBtn?.text = if (ScriptRunner.running) "⏹" else "▶"
+        refresh()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         running = false
-        if (RecordController.recording) RecordController.stop(applicationContext, null)
+        if (RecordController.recording) RecordController.stop(applicationContext, emptyList())
         ScriptRunner.removeListener(runnerListener)
         panel?.let { runCatching { wm.removeView(it) } }
         panel = null
@@ -113,27 +125,54 @@ class OverlayService : Service() {
             cornerRadius = dp(18).toFloat()
         }
 
-        fun button(label: String, size: Float): TextView {
-            val t = TextView(this)
-            t.text = label
-            t.textSize = size
-            t.setTextColor(Color.WHITE)
-            t.gravity = Gravity.CENTER
-            t.minWidth = dp(46)
-            t.minHeight = dp(42)
-            return t
+        fun button(icon: String, glyph: String, size: Float, description: String): View {
+            val drawable = Icons.get(this, icon, 28)
+            val v: View = if (drawable != null) {
+                ImageView(this).apply {
+                    setImageDrawable(drawable)
+                    scaleType = ImageView.ScaleType.CENTER
+                }
+            } else {
+                TextView(this).apply {
+                    text = glyph
+                    textSize = size
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                }
+            }
+            v.contentDescription = description
+            v.minimumWidth = dp(46)
+            v.minimumHeight = dp(42)
+            v.layoutParams = LinearLayout.LayoutParams(dp(46), dp(42))
+            v.setOnTouchListener { view, e ->
+                if (view.isEnabled) {
+                    view.alpha = if (e.action == MotionEvent.ACTION_DOWN || e.action == MotionEvent.ACTION_MOVE) 0.6f else 1f
+                }
+                false
+            }
+            return v
         }
 
-        val play = button("▶", 22f)
-        val rec = button("⏺", 20f)
-        val shot = button("📷", 18f)
-        val gear = button("⚙", 20f)
-        val handle = button("✥", 22f)
-        val close = button("✕", 15f)
+        val play = button("play", "▶", 22f, "Run")
+        val rec = button("record", "⏺", 20f, "Record")
+        val shot = button("camera", "📷", 18f, "Capture template")
+        val gear = button("setting", "⚙", 20f, "Open app")
+        val handle = button("move", "✥", 22f, "Move panel")
+        val close = button("false", "✕", 15f, "Close panel")
         playBtn = play
         recBtn = rec
-        rec.setTextColor(0xFFFF5252.toInt())
+        shotBtn = shot
+        gearBtn = gear
+        (rec as? TextView)?.setTextColor(0xFFFF5252.toInt())
         for (b in listOf(play, rec, shot, gear, handle, close)) col.addView(b)
+        val info = TextView(this)
+        info.textSize = 10f
+        info.setTextColor(Color.WHITE)
+        info.gravity = Gravity.CENTER
+        info.maxWidth = dp(64)
+        info.visibility = View.GONE
+        col.addView(info)
+        strip = info
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -148,7 +187,7 @@ class OverlayService : Service() {
         lp.y = dp(160)
 
         play.setOnClickListener { togglePlay() }
-        rec.setOnClickListener { toggleRecord(col, rec) }
+        rec.setOnClickListener { toggleRecord() }
         shot.setOnClickListener { captureTemplate() }
 
         gear.setOnClickListener {
@@ -174,6 +213,7 @@ class OverlayService : Service() {
                 MotionEvent.ACTION_MOVE -> {
                     lp.x = startX + (e.rawX - touchX).toInt()
                     lp.y = startY + (e.rawY - touchY).toInt()
+                    clamp(col, lp)
                     wm.updateViewLayout(col, lp)
                 }
             }
@@ -182,6 +222,70 @@ class OverlayService : Service() {
 
         wm.addView(col, lp)
         panel = col
+        panelParams = lp
+    }
+
+    /** The panel can never leave the screen. */
+    private fun clamp(view: View, lp: WindowManager.LayoutParams) {
+        val screen = ScreenUtil.info(this)
+        val w = if (view.width > 0) view.width else dp(54)
+        val h = if (view.height > 0) view.height else dp(260)
+        lp.x = lp.x.coerceIn(0, maxOf(0, screen.width - w))
+        lp.y = lp.y.coerceIn(0, maxOf(0, screen.height - h))
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val view = panel ?: return
+        val lp = panelParams ?: return
+        view.post {
+            clamp(view, lp)
+            wm.updateViewLayout(view, lp)
+        }
+    }
+
+    private fun showProgress(progress: Progress?) {
+        val view = strip ?: return
+        view.visibility = if (progress == null) View.GONE else View.VISIBLE
+        view.text = progress?.text()?.replace(" · ", "\n") ?: ""
+        val col = panel ?: return
+        val lp = panelParams ?: return
+        col.post {
+            if (panel !== col) return@post
+            val x = lp.x
+            val y = lp.y
+            clamp(col, lp)
+            if (x != lp.x || y != lp.y) wm.updateViewLayout(col, lp)
+        }
+    }
+
+    private fun panelRect(): Rect? {
+        val view = panel ?: return null
+        val loc = IntArray(2)
+        view.getLocationOnScreen(loc)
+        return Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
+    }
+
+    private fun setIcon(view: View?, icon: String, glyph: String) {
+        if (view is ImageView) view.setImageDrawable(Icons.get(this, icon, 28))
+        if (view is TextView) view.text = glyph
+    }
+
+    private fun enable(view: View?, on: Boolean) {
+        view?.isEnabled = on
+        view?.alpha = if (on) 1f else 0.35f
+    }
+
+    /** While recording only the stop button works; while running, recording is off. */
+    private fun refresh() {
+        val running = ScriptRunner.running
+        val recording = RecordController.recording
+        setIcon(playBtn, if (running) "stop" else "play", if (running) "⏹" else "▶")
+        setIcon(recBtn, if (recording) "stop" else "record", if (recording) "⏹" else "⏺")
+        enable(playBtn, !recording)
+        enable(shotBtn, !recording)
+        enable(gearBtn, !recording)
+        enable(recBtn, recording || !running)
     }
 
     private fun togglePlay() {
@@ -198,39 +302,41 @@ class OverlayService : Service() {
         ScriptRunner.start(this, text, 0)
     }
 
-    private fun toggleRecord(panelView: View, button: TextView) {
+    private fun toggleRecord() {
         if (RecordController.recording) {
-            // The tap on this very button must not end up in the script.
-            val loc = IntArray(2)
-            panelView.getLocationOnScreen(loc)
-            val area = Rect(loc[0], loc[1], loc[0] + panelView.width, loc[1] + panelView.height)
-            val name = RecordController.stop(applicationContext, area)
-            button.text = "⏺"
+            // touches on the panel (where it was and where it is now) are not part of the recording
+            val name = RecordController.stop(applicationContext, listOfNotNull(recordStartRect, panelRect()))
             if (name == null) {
                 Toast.makeText(this, "Nothing was recorded", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(this, "Saved as '$name'. Open the app to edit it.", Toast.LENGTH_LONG).show()
             }
         } else {
+            recordStartRect = panelRect()
             val error = RecordController.start(applicationContext)
             if (error != null) {
                 Toast.makeText(this, error, Toast.LENGTH_LONG).show()
             } else {
-                button.text = "⏹"
-                Toast.makeText(this, "Recording… touch the screen, then press ⏹", Toast.LENGTH_SHORT).show()
+                val mode = if (ScriptStore(applicationContext).preciseRecord) "precise" else "simple"
+                Toast.makeText(this, "Recording ($mode)… touch the screen, then press stop", Toast.LENGTH_SHORT).show()
             }
         }
+        refresh()
     }
 
-    /** Hides the panel for a moment so it is not in the screenshot, then opens the capture screen. */
+    /** Hides the panel for the screenshot only; it must be visible again to open an activity. */
     private fun captureTemplate() {
         panel?.visibility = View.INVISIBLE
         Thread {
             Thread.sleep(300)
-            val error = CaptureFlow.captureAndOpen(applicationContext)
+            val shot = CaptureFlow.takeShot(applicationContext)
             ui.post {
                 panel?.visibility = View.VISIBLE
-                if (error != null) Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+                if (shot == null) {
+                    Toast.makeText(this, "Screenshot failed (is root granted?)", Toast.LENGTH_LONG).show()
+                } else {
+                    panel?.post { CaptureFlow.open(applicationContext, shot) }
+                }
             }
         }.start()
     }
