@@ -3,11 +3,15 @@ package com.autoclick.core
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.OutputStream
+import java.util.concurrent.Executors
+import java.util.concurrent.locks.LockSupport
 
 /**
  * Writes Linux input events straight to the touchscreen device through a root
@@ -75,9 +79,9 @@ class RawTouchInjector private constructor(
         val alive = BooleanArray(strokes.size) { true }
         val total = strokes.maxOf { it.durationMs }
 
-        send(downFrame(strokes, ids, info))
-        val startNs = System.nanoTime()
         try {
+            send(downFrame(strokes, ids, info))
+            val startNs = System.nanoTime()
             while (true) {
                 val t = ((System.nanoTime() - startNs) / 1_000_000).toInt()
                 send(moveFrame(strokes, alive, t, info))
@@ -90,6 +94,52 @@ class RawTouchInjector private constructor(
                 if (alive.any { it }) send(liftFrame(alive))
             }
         }
+    }
+
+    /** Every frame is scheduled from one start time, so delays never add up. */
+    override suspend fun playTrace(trace: Trace, speed: Int): String = lock.withLock {
+        val frames = TracePlan.frames(trace, speed, device) { newId() }
+        val bytes = frames.map { Evdev.encode(it.events, is64Bit) } // nothing is built while timing
+        val late = LongArray(frames.size)
+        val rotation = screen().rotation
+        val thread = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "trace-replay").apply { priority = Thread.MAX_PRIORITY }
+        }.asCoroutineDispatcher()
+        thread.use {
+            withContext(it) {
+                var mask = 0
+                try {
+                    val t0 = System.nanoTime()
+                    for (i in frames.indices) {
+                        val target = t0 + frames[i].atNs
+                        while (true) {
+                            ensureActive()
+                            val left = target - System.nanoTime()
+                            if (left <= SPIN_NS) break
+                            LockSupport.parkNanos(minOf(left - SPIN_NS, 5_000_000L))
+                        }
+                        while (System.nanoTime() < target) ensureActive()
+                        late[i] = System.nanoTime() - target
+                        mask = mask or frames[i].downMask
+                        out.write(bytes[i])
+                        out.flush()
+                        mask = frames[i].downMask
+                    }
+                } finally {
+                    if (mask != 0) {
+                        val alive = BooleanArray(32) { s -> mask and (1 shl s) != 0 }
+                        out.write(Evdev.encode(liftFrame(alive), is64Bit))
+                        out.flush()
+                    }
+                }
+            }
+        }
+        late.sort()
+        fun ms(v: Long) = "%.2f".format(v / 1_000_000.0)
+        val stats = if (late.isEmpty()) "no frames" else
+            "frames ${late.size}, late ms: median ${ms(late[late.size / 2])}, " +
+                "p95 ${ms(late[(late.size - 1) * 95 / 100])}, max ${ms(late.last())}"
+        if (rotation != trace.rotation) "$stats (warning: screen rotation differs from the recording)" else stats
     }
 
     private fun newId(): Int {
@@ -177,6 +227,7 @@ class RawTouchInjector private constructor(
     }
 
     companion object {
+        private const val SPIN_NS = 2_000_000L
         private val SAFE_PATH = Regex("^/dev/input/event\\d+$")
 
         /** Returns null when no usable touchscreen was found (caller should fall back). */

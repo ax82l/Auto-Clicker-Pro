@@ -7,48 +7,119 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Turns the raw event stream of the touchscreen (what `cat /dev/input/eventN` prints: little
- * endian input_event structs) into a script: taps, holds, swipes, free paths, multi-touch
- * groups and the waits between them.
+ * Turns the raw event stream of the touchscreen into either a precise [Trace] (every event
+ * with its microsecond time) or an editable script of taps, swipes and paths.
+ *
+ * The input_event size is detected from the stream itself; [is64Bit] is only the fallback.
  */
 class TouchRecorder(
     private val device: TouchDevice,
-    private val screen: ScreenInfo,
+    screen: ScreenInfo,
     private val is64Bit: Boolean
 ) {
     class Stroke(val startMs: Long, val endMs: Long, val points: List<Point>)
 
-    private class Active(val startMs: Long) {
-        val xs = ArrayList<Int>()
-        val ys = ArrayList<Int>()
+    private class Press(val finger: Int, val screen: ScreenInfo) {
+        var downUs = 0L
+        var upUs = 0L
+        val events = ArrayList<Pair<Int, TraceEvent>>() // sequence number to event
+        var lifted = false
     }
 
-    private val recSize = if (is64Bit) 24 else 16
-    private var pending = ByteArray(0)
+    private var screen = screen
+    private val turns = ArrayList<Pair<Long, Int>>() // time in µs, new rotation
+    private var lastUs = 0L
+    private var recSize = 0 // 0 until the layout is known
+    private var pending = ByteArray(8192)
+    private var size = 0
     private var slot = 0
-    private val active = HashMap<Int, Active>()
+    private var seq = 0
+    private val active = HashMap<Int, Press>()
+    // The kernel only reports values that changed, so positions persist per slot across touches.
     private val curX = HashMap<Int, Int>()
     private val curY = HashMap<Int, Int>()
-    private val strokes = ArrayList<Stroke>()
+    private val done = ArrayList<Press>()
+
+    /** True when a multi group lost the delay between fingers in the simple script. */
+    var lostStagger = false
+        private set
 
     /** Feed the first [len] bytes of [buf] as they arrive from the device. */
     fun feed(buf: ByteArray, len: Int) {
-        pending += buf.copyOf(len)
-        var off = 0
-        while (pending.size - off >= recSize) {
-            handle(pending, off)
-            off += recSize
-        }
-        pending = pending.copyOfRange(off, pending.size)
+        if (size + len > pending.size) pending = pending.copyOf(max(pending.size * 2, size + len))
+        System.arraycopy(buf, 0, pending, size, len)
+        size += len
+        if (recSize == 0) detect(final = false)
+        drain()
     }
 
-    val strokeCount: Int get() = strokes.size
+    /** Call when the screen rotates during a recording. */
+    fun onScreenChanged(info: ScreenInfo) {
+        if (info == screen) return
+        screen = info
+        turns.add(lastUs to info.rotation)
+    }
 
-    private fun handle(b: ByteArray, off: Int) {
-        val bb = ByteBuffer.wrap(b, off, recSize).order(ByteOrder.LITTLE_ENDIAN)
+    val strokeCount: Int get() = done.size
+
+    private fun drain() {
+        if (recSize == 0) return
+        var off = 0
+        while (size - off >= recSize) {
+            handle(off)
+            off += recSize
+        }
+        if (off > 0) {
+            System.arraycopy(pending, off, pending, 0, size - off)
+            size -= off
+        }
+    }
+
+    private fun plausible(rec: Int): Boolean {
+        val wide = rec == 24
+        val bb = ByteBuffer.wrap(pending, 0, size).order(ByteOrder.LITTLE_ENDIAN)
+        var last = 0L
+        val n = minOf(size / rec, 16)
+        if (n == 0) return false
+        for (i in 0 until n) {
+            val o = i * rec
+            val sec = if (wide) bb.getLong(o) else bb.getInt(o).toLong() and 0xFFFFFFFFL
+            val usec = if (wide) bb.getLong(o + 8) else bb.getInt(o + 4).toLong() and 0xFFFFFFFFL
+            val t = o + if (wide) 16 else 8
+            val type = bb.getShort(t).toInt() and 0xFFFF
+            val code = bb.getShort(t + 2).toInt() and 0xFFFF
+            if (usec !in 0L..999_999L || sec < 0 || sec > 1L shl 40) return false
+            val ok = when (type) {
+                Evdev.EV_SYN -> code <= 3
+                Evdev.EV_KEY -> code < 0x300
+                Evdev.EV_ABS -> code < 0x40
+                4 -> code <= 5
+                else -> false
+            }
+            val time = sec * 1_000_000 + usec
+            if (!ok || time < last) return false
+            last = time
+        }
+        return true
+    }
+
+    private fun detect(final: Boolean) {
+        if (!final && size < 16 * 24) return
+        val a = plausible(16)
+        val b = plausible(24)
+        recSize = when {
+            a && !b -> 16
+            b && !a -> 24
+            final || size >= 64 * 24 -> if (is64Bit) 24 else 16
+            else -> 0
+        }
+    }
+
+    private fun handle(off: Int) {
+        val bb = ByteBuffer.wrap(pending, off, recSize).order(ByteOrder.LITTLE_ENDIAN)
         val sec: Long
         val usec: Long
-        if (is64Bit) {
+        if (recSize == 24) {
             sec = bb.long
             usec = bb.long
         } else {
@@ -58,62 +129,93 @@ class TouchRecorder(
         val type = bb.short.toInt() and 0xFFFF
         val code = bb.short.toInt() and 0xFFFF
         val value = bb.int
-        val ms = sec * 1000 + usec / 1000
+        val us = sec * 1_000_000 + usec
 
         when (type) {
             Evdev.EV_ABS -> when (code) {
                 Evdev.ABS_MT_SLOT -> slot = value
                 Evdev.ABS_MT_TRACKING_ID ->
-                    if (value == -1) {
-                        finish(slot, ms)
-                    } else {
-                        active[slot] = Active(ms)
-                        curX.remove(slot)
-                        curY.remove(slot)
-                    }
+                    if (value == -1) active[slot]?.lifted = true
+                    else active[slot] = Press(slot, screen)
                 Evdev.ABS_MT_POSITION_X -> curX[slot] = value
                 Evdev.ABS_MT_POSITION_Y -> curY[slot] = value
             }
-            Evdev.EV_SYN -> if (code == 0) sample()
+            Evdev.EV_SYN -> if (code == 0) frame(us)
         }
     }
 
-    private fun sample() {
-        for ((s, a) in active) {
-            val x = curX[s] ?: continue
-            val y = curY[s] ?: continue
-            if (a.xs.isEmpty() || a.xs.last() != x || a.ys.last() != y) {
-                a.xs.add(x)
-                a.ys.add(y)
+    private fun frame(us: Long) {
+        lastUs = us
+        val it = active.values.iterator()
+        while (it.hasNext()) {
+            val p = it.next()
+            val x = curX[p.finger]
+            val y = curY[p.finger]
+            if (x != null && y != null) {
+                val prev = p.events.lastOrNull()?.second
+                if (prev == null) {
+                    p.downUs = us
+                    p.events.add(seq++ to TraceEvent(us, p.finger, 'D', x, y))
+                } else if (!p.lifted && (prev.rx != x || prev.ry != y)) {
+                    p.events.add(seq++ to TraceEvent(us, p.finger, 'M', x, y))
+                }
+                if (p.lifted) {
+                    p.upUs = us
+                    p.events.add(seq++ to TraceEvent(us, p.finger, 'U', x, y))
+                    done.add(p)
+                }
             }
+            if (p.lifted) it.remove()
         }
     }
 
-    private fun finish(slotId: Int, ms: Long) {
-        val a = active.remove(slotId) ?: return
-        if (a.xs.isEmpty()) return
-        val pts = a.xs.indices.map { i ->
-            val (x, y) = Evdev.fromRaw(a.xs[i], a.ys[i], screen, device)
-            Point(x.toFloat(), y.toFloat())
+    private fun finishStream() {
+        if (recSize == 0) detect(final = true)
+        drain()
+    }
+
+    /** Presses that do not start in an ignored area (the whole press is kept or dropped). */
+    private fun kept(ignore: ((Int, Int) -> Boolean)?): List<Press> {
+        finishStream()
+        return done.filter { p ->
+            val d = p.events.first().second
+            val (x, y) = Evdev.fromRaw(d.rx, d.ry, p.screen, device)
+            ignore == null || !ignore(x, y)
+        }.sortedBy { it.downUs }
+    }
+
+    /** The full-resolution timeline, or null when nothing was recorded. */
+    fun toTrace(ignore: ((Int, Int) -> Boolean)? = null): Trace? {
+        val presses = kept(ignore)
+        if (presses.isEmpty()) return null
+        val origin = presses.first().downUs
+        val start = presses.first().screen
+        val events = presses.flatMap { it.events }
+            .sortedWith(compareBy<Pair<Int, TraceEvent>> { it.second.tUs }.thenBy { it.first })
+            .map { it.second.copy(tUs = it.second.tUs - origin) }
+            .toMutableList()
+        for ((t, rotation) in turns) {
+            val at = t - origin
+            if (at <= 0 || at >= events.last().tUs) continue
+            val i = events.indexOfFirst { it.tUs > at }
+            events.add(i, TraceEvent(at, 0, 'R', rotation, 0))
         }
-        strokes.add(Stroke(a.startMs, ms, pts))
+        return Trace(device.maxX, device.maxY, start.width, start.height, start.rotation, events)
     }
 
     // ------------------------------------------------------------------
-    // script generation
+    // simple (editable) script
     // ------------------------------------------------------------------
 
-    /**
-     * The recorded script. Strokes whose first point satisfies [ignore] are dropped (used to
-     * leave out the tap on the recorder's own stop button).
-     */
     fun toScript(ignore: ((Int, Int) -> Boolean)? = null): String {
-        val list = strokes
-            .filter { s ->
-                val p = s.points.first()
-                ignore == null || !ignore(p.x.roundToInt(), p.y.roundToInt())
+        lostStagger = false
+        val list = kept(ignore).map { p ->
+            val pts = p.events.map { (_, e) ->
+                val (x, y) = Evdev.fromRaw(e.rx, e.ry, p.screen, device)
+                Point(x.toFloat(), y.toFloat())
             }
-            .sortedBy { it.startMs }
+            Stroke(p.downUs / 1000, p.upUs / 1000, pts)
+        }
 
         val groups = ArrayList<MutableList<Stroke>>()
         var groupEnd = Long.MIN_VALUE
@@ -132,14 +234,15 @@ class TouchRecorder(
         for (g in groups) {
             val start = g.minOf { it.startMs }
             val end = g.maxOf { it.endMs }
-            if (prevEnd >= 0 && start - prevEnd >= 80) {
-                sb.append("wait ").append(((start - prevEnd + 5) / 10) * 10).append('\n')
+            if (prevEnd >= 0 && start - prevEnd >= 10) {
+                sb.append("wait ").append(start - prevEnd).append('\n')
             }
             if (g.size == 1) {
-                for (line in gesture(g[0])) sb.append(line).append('\n')
+                for (line in gesture(g[0], inMulti = false)) sb.append(line).append('\n')
             } else {
+                if (g.any { it.startMs - start > 8 }) lostStagger = true
                 sb.append("multi\n")
-                for (s in g) for (line in gesture(s)) sb.append("  ").append(line).append('\n')
+                for (s in g) for (line in gesture(s, inMulti = true)) sb.append("  ").append(line).append('\n')
                 sb.append("end\n")
             }
             prevEnd = end
@@ -147,8 +250,8 @@ class TouchRecorder(
         return sb.toString()
     }
 
-    private fun gesture(s: Stroke): List<String> {
-        val d = max(20L, s.endMs - s.startMs).toInt()
+    private fun gesture(s: Stroke, inMulti: Boolean): List<String> {
+        val d = max(1L, s.endMs - s.startMs).toInt()
         val p = s.points
         val first = p.first()
         val last = p.last()
@@ -156,13 +259,13 @@ class TouchRecorder(
         val y1 = first.y.roundToInt()
         val reach = p.maxOf { hypot(it.x - first.x, it.y - first.y) }
 
-        if (reach < 24f) {
-            return listOf(if (d < 150) "tap $x1 $y1" else "hold $x1 $y1 $d")
+        if (reach <= 6f) {
+            return listOf(if (inMulti) "hold $x1 $y1 $d" else "tap $x1 $y1 $d")
         }
-        if (isStraight(p)) {
+        if (reach >= 24f && isStraight(p)) {
             return listOf("swipe $x1 $y1 ${last.x.roundToInt()} ${last.y.roundToInt()} $d")
         }
-        var eps = 10f
+        var eps = if (reach < 24f) 1f else 10f
         var simple = simplify(p, eps)
         while (simple.size > 40) {
             eps *= 1.5f

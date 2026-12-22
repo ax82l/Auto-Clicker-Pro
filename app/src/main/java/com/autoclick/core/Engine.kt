@@ -35,6 +35,7 @@ interface EngineListener {
     /** total == -1 means 'repeat forever' or 'while'. */
     fun onLoopIteration(line: Int, iteration: Int, total: Int) {}
     fun onVariable(name: String, value: Int) {}
+    fun onInfo(line: Int, message: String) {}
     fun onError(line: Int, message: String) {}
 
     /** completed == false means the user stopped it or an error occurred. */
@@ -58,8 +59,10 @@ class Engine(
     private val finder: ImageFinder? = null,
     private val textReader: TextReader? = null,
     private val dry: DryClock? = null,
-    private val random: Random = Random.Default
+    private val random: Random = Random.Default,
+    private val trace: RunTrace? = null
 ) {
+    private var currentLine = 0
     @Volatile private var job: Job? = null
     @Volatile private var jitterPx = 0
 
@@ -156,9 +159,12 @@ class Engine(
                 d.truncated = true
                 throw StopSignal()
             }
+            currentLine = c.line
             if (silent == 0) listener.onLine(c.line, c)
             try {
                 exec(c)
+                // the screen may have changed: a cached screenshot must not be reused
+                if (changesScreen(c)) pixels?.invalidate()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ControlSignal) {
@@ -169,6 +175,13 @@ class Engine(
                 throw ScriptException(c.line, e.message ?: e.toString())
             }
         }
+    }
+
+    private fun changesScreen(c: Command) = when (c) {
+        is Command.Tap, is Command.Hold, is Command.Swipe, is Command.Path, is Command.Arc,
+        is Command.Bezier, is Command.Circle, is Command.Rect, is Command.Pinch, is Command.Rotate,
+        is Command.Write, is Command.Multi, is Command.Key, is Command.Type, is Command.Replay -> true
+        else -> false
     }
 
     private suspend fun exec(c: Command) {
@@ -248,11 +261,18 @@ class Engine(
             is Command.Write -> {
                 val (dx, dy) = offset()
                 // the letters are drawn one stroke after the other
+                var previousEnd = 0
                 for (s in planned(c, dx, dy, c.line)) {
                     currentCoroutineContext().ensureActive()
+                    // the same pause between strokes that the preview shows
+                    val gap = (s.startMs - previousEnd).coerceAtLeast(0)
+                    if (dry != null) dry.nowMs += gap else delay(gap.toLong())
+                    previousEnd = s.startMs + s.durationMs
                     injector.stroke(s.points, s.durationMs)
                 }
             }
+
+            is Command.Replay -> listener.onInfo(c.line, injector.playTrace(c.trace, c.speed))
 
             is Command.Multi -> {
                 val (dx, dy) = offset()
@@ -293,7 +313,17 @@ class Engine(
                 val hi = r(c.max, c.line).toLong()
                 if (lo < 0 || hi < lo) throw ScriptException(c.line, "invalid wait time")
                 val ms = if (hi > lo) random.nextLong(lo, hi + 1) else lo
-                if (dry != null) dry.nowMs += ms else delay(ms)
+                if (dry != null) {
+                    dry.nowMs += ms
+                } else if (trace == null) {
+                    delay(ms)
+                } else {
+                    val start = System.nanoTime()
+                    delay(ms)
+                    val actual = (System.nanoTime() - start) / 1_000_000.0
+                    val line = c.line
+                    trace.detail(line, Detail { "wait requested $ms ms, actual ${"%.1f".format(actual)} ms" })
+                }
             }
 
             is Command.Jitter -> jitterPx = r(c.px, c.line).coerceAtLeast(0)
@@ -333,12 +363,13 @@ class Engine(
                     } catch (e: ContinueSignal) {
                         // go on with the next iteration
                     }
+                    if (dry == null) delay(1) // never spin the CPU, and keeps the loop cancellable
                 }
             }
 
             is Command.While -> {
                 var i = 0
-                while (eval(c.cond, c.line)) {
+                while (test(c.cond, c.line)) {
                     i++
                     listener.onLoopIteration(c.line, i, -1)
                     try {
@@ -352,7 +383,7 @@ class Engine(
                 }
             }
 
-            is Command.If -> runAll(if (eval(c.cond, c.line)) c.thenBody else c.elseBody)
+            is Command.If -> runAll(if (test(c.cond, c.line)) c.thenBody else c.elseBody)
 
             is Command.Break -> throw BreakSignal()
 
@@ -376,6 +407,8 @@ class Engine(
                     throw ScriptException(c.line, "calls are nested too deeply (endless recursion?)")
                 }
                 val values = c.args.map { r(it, c.line) } // evaluated in the caller's scope
+                val depth = frames.size // read now: the text is built later on another thread
+                trace?.detail(c.line, Detail { "call ${f.name} $values depth $depth" })
                 val frame = HashMap<String, Int>()
                 f.params.forEachIndexed { i, p -> frame[p] = values[i] }
                 val origin = origins[f.name]
@@ -396,6 +429,19 @@ class Engine(
                 }
             }
         }
+    }
+
+    private suspend fun test(cond: Condition, line: Int): Boolean {
+        if (trace == null) return eval(cond, line)
+        val start = System.nanoTime()
+        val result = eval(cond, line)
+        val ms = (System.nanoTime() - start) / 1_000_000.0
+        val values = if (cond is Condition.Compare) " [${r(cond.left, line)} ${cond.op} ${r(cond.right, line)}]" else ""
+        val at = if (result && (cond is Condition.FindImage || cond is Condition.FindColor)) {
+            " at (${lookup("found_x")}, ${lookup("found_y")})"
+        } else ""
+        trace.detail(line, Detail { "if ${BlockCodec.condText(cond)}$values -> $result$at (${"%.1f".format(ms)} ms)" })
+        return result
     }
 
     private suspend fun eval(cond: Condition, line: Int): Boolean = when (cond) {
@@ -478,6 +524,10 @@ class Engine(
     private fun lookup(name: String): Int? = frames.lastOrNull()?.get(name) ?: globals[name]
 
     private fun assign(name: String, value: Int) {
+        if (trace != null) {
+            val old = lookup(name)
+            trace.detail(currentLine, Detail { "$name: ${old ?: "unset"} -> $value" })
+        }
         val frame = frames.lastOrNull()
         if (frame != null && frame.containsKey(name)) {
             frame[name] = value // a parameter of the running function

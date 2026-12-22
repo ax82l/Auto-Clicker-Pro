@@ -23,10 +23,23 @@ object GesturePreviews {
     private class NotLiteral : Exception()
 
     /** Preview of a single block; null when it is not a gesture or uses $variables. */
+    private val cache = object : LinkedHashMap<String, GesturePreview?>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, GesturePreview?>) = size > 512
+    }
+
+    /** How many previews were actually computed (not served from the cache). */
+    var computations = 0
+        private set
+
+    @Synchronized
     fun ofNode(node: BlockNode): GesturePreview? {
-        val r = Parser.parse(BlockCodec.toScript(listOf(node)).text)
-        if (!r.ok || r.commands.size != 1) return null
-        return of(r.commands[0])
+        val text = BlockCodec.toScript(listOf(node)).text
+        if (cache.containsKey(text)) return cache[text]
+        computations++
+        val r = Parser.parse(text)
+        val preview = if (!r.ok || r.commands.size != 1) null else of(r.commands[0])
+        cache[text] = preview
+        return preview
     }
 
     fun of(c: Command): GesturePreview? =
@@ -63,6 +76,8 @@ object GesturePreviews {
         is Command.Pinch -> "pinch at (${c.cx}, ${c.cy}) radius ${c.r1} to ${c.r2} in ${c.durationMs} ms"
         is Command.Rotate -> "rotate at (${c.cx}, ${c.cy}) ${c.from} to ${c.to} degrees in ${c.durationMs} ms"
         is Command.Write -> "write \"${c.text}\" ($strokeCount strokes)"
+        is Command.Replay ->
+            "recording: $strokeCount touches, ${"%.1f".format(c.trace.durationUs * 100.0 / c.speed / 1_000_000)} s"
         is Command.Multi -> "$strokeCount fingers at once"
         else -> "gesture"
     }

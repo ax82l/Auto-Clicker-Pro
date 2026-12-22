@@ -280,6 +280,9 @@ sealed class Command {
         val text: String, val x: Num, val y: Num, val height: Num, val durationMs: Num
     ) : Command()
 
+    /** Replays a precise recording; speed is a percentage and scales time only. */
+    data class Replay(override val line: Int, val speed: Int, val trace: Trace) : Command()
+
     /** Reads a number from the screen with OCR into a variable (-1 if none was found). */
     data class ReadNum(
         override val line: Int,

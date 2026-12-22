@@ -173,6 +173,8 @@ object StrokePlanner {
                 }
             }
 
+            is Command.Replay -> c.trace.strokes(c.speed)
+
             is Command.Write -> {
                 val x = num(c.x) + dx
                 val y = num(c.y) + dy

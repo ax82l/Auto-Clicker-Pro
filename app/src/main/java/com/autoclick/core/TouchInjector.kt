@@ -34,6 +34,12 @@ interface TouchInjector : AutoCloseable {
             "multi-touch needs raw touch mode (root; switch 'Touch' to Auto in the app)"
         )
 
+    /** Replays a precise recording with absolute timing; returns a lateness summary. */
+    suspend fun playTrace(trace: Trace, speed: Int): String =
+        throw UnsupportedOperationException(
+            "precise recordings need raw touch mode (root; switch 'Touch' to Auto in the app)"
+        )
+
     /** Presses an Android key code (back, home, ...). */
     suspend fun key(code: Int): Unit =
         throw UnsupportedOperationException("key presses need root")
@@ -71,18 +77,25 @@ class ShellTouchInjector : TouchInjector {
 
     override suspend fun tap(x: Int, y: Int) = sh("input touchscreen tap $x $y")
 
-    override suspend fun hold(x: Int, y: Int, durationMs: Int) =
-        sh("input touchscreen swipe $x $y $x $y $durationMs")
+    // Sent point by point so that Stop can interrupt a long hold or swipe.
+    override suspend fun hold(x: Int, y: Int, durationMs: Int) = swipe(x, y, x, y, durationMs)
 
     override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int) =
-        sh("input touchscreen swipe $x1 $y1 $x2 $y2 $durationMs")
+        stroke(
+            Curves.line(
+                Point(x1.toFloat(), y1.toFloat()),
+                Point(x2.toFloat(), y2.toFloat()),
+                maxOf(2, Curves.steps(durationMs, minStepMs))
+            ),
+            durationMs
+        )
 
     override suspend fun stroke(points: List<Point>, durationMs: Int) {
         require(points.size >= 2) { "stroke needs at least 2 points" }
         val startNs = System.nanoTime()
         var last = points.first()
-        sh("input touchscreen motionevent DOWN ${last.x.roundToInt()} ${last.y.roundToInt()}")
         try {
+            sh("input touchscreen motionevent DOWN ${last.x.roundToInt()} ${last.y.roundToInt()}")
             for (i in 1 until points.size) {
                 val targetMs = durationMs.toLong() * i / (points.size - 1)
                 val elapsedMs = (System.nanoTime() - startNs) / 1_000_000

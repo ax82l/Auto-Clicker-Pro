@@ -31,7 +31,13 @@ object TemplateMatcher {
     private const val CANDIDATES = 8
     private const val COARSE_MARGIN = 12.0
 
-    fun find(screen: Frame, tpl: Frame, minPercent: Int, area: IntArray?): Pair<Int, Int>? {
+    fun find(
+        screen: Frame,
+        tpl: Frame,
+        minPercent: Int,
+        area: IntArray?,
+        check: () -> Unit = {} // throws to cancel a long search
+    ): Pair<Int, Int>? {
         val r = clampArea(screen, area) ?: return null
         val ax = r[0]
         val ay = r[1]
@@ -56,12 +62,28 @@ object TemplateMatcher {
         }
 
         if (f == 1) {
+            // |sum(region) - sum(template)| per channel is a lower bound of the difference sum
+            val sums = Array(3) { integral(region, 16 - 8 * it) }
+            val want = IntArray(3) { c -> tpl.rgb.sumOf { (it shr (16 - 8 * c)) and 0xFF } }
+            val stride = region.width + 1
             for (y in 0..region.height - tpl.height) {
-                for (x in 0..region.width - tpl.width) consider(x, y)
+                check()
+                for (x in 0..region.width - tpl.width) {
+                    val a = y * stride + x
+                    val b = a + tpl.width
+                    val c = (y + tpl.height) * stride + x
+                    val d = c + tpl.width
+                    var bound = 0L
+                    for (k in 0..2) {
+                        val s = sums[k]
+                        bound += abs(s[d] - s[b] - s[c] + s[a] - want[k])
+                    }
+                    if (bound <= min(maxMad, bestMad) * (tpl.width * tpl.height * 3)) consider(x, y)
+                }
             }
         } else {
             val rs = downscale(region, f)
-            val ts = downscale(tpl, f)
+            val ts = smallTemplate(tpl, f)
             if (ts.width > rs.width || ts.height > rs.height) return null
 
             val candX = IntArray(CANDIDATES)
@@ -69,6 +91,7 @@ object TemplateMatcher {
             val candM = DoubleArray(CANDIDATES) { Double.MAX_VALUE }
             var limit = maxMad + COARSE_MARGIN
             for (v in 0..rs.height - ts.height) {
+                check()
                 for (u in 0..rs.width - ts.width) {
                     val m = mad(rs, ts, u, v, limit)
                     if (m > limit) continue
@@ -87,6 +110,7 @@ object TemplateMatcher {
                 }
             }
             for (k in 0 until CANDIDATES) {
+                check()
                 if (candM[k] == Double.MAX_VALUE) break
                 for (dy in -f..f) {
                     for (dx in -f..f) consider(candX[k] * f + dx, candY[k] * f + dy)
@@ -122,6 +146,24 @@ object TemplateMatcher {
             abs((a and 0xFF) - (b and 0xFF)) <= tol
 
     // ------------------------------------------------------------------
+
+    private val smallCache = java.util.WeakHashMap<Frame, Frame>()
+
+    private fun smallTemplate(tpl: Frame, f: Int): Frame =
+        synchronized(smallCache) { smallCache.getOrPut(tpl) { downscale(tpl, f) } }
+
+    private fun integral(f: Frame, shift: Int): IntArray {
+        val stride = f.width + 1
+        val out = IntArray(stride * (f.height + 1))
+        for (y in 0 until f.height) {
+            var row = 0
+            for (x in 0 until f.width) {
+                row += (f.rgb[y * f.width + x] shr shift) and 0xFF
+                out[(y + 1) * stride + x + 1] = out[y * stride + x + 1] + row
+            }
+        }
+        return out
+    }
 
     private fun clampArea(f: Frame, area: IntArray?): IntArray? {
         if (area == null) return intArrayOf(0, 0, f.width, f.height)
@@ -173,7 +215,11 @@ object TemplateMatcher {
         val total = t.width * t.height * 3
         val maxSum = limit * total
         var sum = 0L
-        for (j in 0 until t.height) {
+        // rows are visited spread out, so a mismatch is found early; the total is the same
+        // the step must not divide the height, or some rows would be skipped
+        val spread = if (t.height % 7 != 0) 7 else if (t.height % 5 != 0) 5 else if (t.height % 3 != 0) 3 else 1
+        for (n in 0 until t.height) {
+            val j = (n * spread) % t.height
             var fi = (y + j) * f.width + x
             var ti = j * t.width
             for (i in 0 until t.width) {

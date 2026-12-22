@@ -63,6 +63,13 @@ class RecordingInjector(private val clock: DryClock) : TouchInjector {
 
     override suspend fun multiStrokes(strokes: List<TimedStroke>) = record(strokes)
 
+    override suspend fun playTrace(trace: Trace, speed: Int): String {
+        val start = clock.nowMs
+        record(trace.strokes(speed))
+        clock.nowMs = start + trace.durationUs * 100 / speed / 1000
+        return "simulated"
+    }
+
     override suspend fun key(code: Int) {
         clock.nowMs += 50
     }
@@ -79,7 +86,9 @@ object DryRun {
         val events: List<DryEvent>,
         val totalMs: Long,
         val truncated: Boolean,
-        val error: String?
+        val error: String?,
+        /** Every command line in the order it ran, with its virtual start time. */
+        val lines: List<Pair<Int, Long>>
     )
 
     /**
@@ -94,9 +103,14 @@ object DryRun {
         val clock = DryClock(pixelResult)
         val done = CompletableDeferred<Unit>()
         var error: String? = null
+        val lines = ArrayList<Pair<Int, Long>>()
         val engine = Engine(
             RecordingInjector(clock),
             object : EngineListener {
+                override fun onLine(line: Int, command: Command) {
+                    lines.add(line to clock.nowMs)
+                }
+
                 override fun onError(line: Int, message: String) {
                     error = "Line $line: $message"
                 }
@@ -115,6 +129,6 @@ object DryRun {
         engine.start(scope, commands)
         done.await()
         scope.cancel()
-        return Result(clock.events.toList(), clock.nowMs, clock.truncated, error)
+        return Result(clock.events.toList(), clock.nowMs, clock.truncated, error, lines)
     }
 }

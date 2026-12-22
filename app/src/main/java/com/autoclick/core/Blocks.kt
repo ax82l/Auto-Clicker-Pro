@@ -16,6 +16,9 @@ enum class Shape {
     /** Header plus a list of text lines (path points). */
     LINES,
 
+    /** A summarized data block (a recording); its lines are not editable. */
+    DATA,
+
     /** C-shaped block holding other blocks (repeat, while, multi, def). */
     C,
 
@@ -92,6 +95,12 @@ enum class BlockKind(
     FINGER(
         "Finger", Category.TOUCH, "finger {} {} {} {}",
         "finger from {} {} to {} {}", listOf("300", "1000", "300", "600")
+    ),
+
+    RECORDING(
+        "Recording", Category.TOUCH, "trace speed {} {}",
+        "replay recording at speed {} %", listOf("100", "panel 1079 2399 screen 1080 2400 0"), Shape.DATA,
+        "", listOf("0 0 D 540 1200", "50000 0 U 540 1200")
     ),
 
     // ---- timing ----
@@ -197,7 +206,7 @@ object BlockCodec {
                 val header = n.kind.format(n.fields).trimEnd()
                 when (n.kind.shape) {
                     Shape.STACK -> emit(depth, header)
-                    Shape.LINES -> {
+                    Shape.LINES, Shape.DATA -> {
                         emit(depth, header)
                         for (l in n.lines) {
                             if (l.isBlank()) continue
@@ -308,6 +317,10 @@ object BlockCodec {
         is Command.Include -> make(BlockKind.INCLUDE, c.name)
         is Command.Key -> make(BlockKind.KEY, c.name)
         is Command.Type -> make(BlockKind.TYPE, c.text)
+        is Command.Replay -> make(BlockKind.RECORDING, c.speed, c.trace.header()).also { n ->
+            n.lines.clear()
+            c.trace.events.forEach { n.lines.add(it.toLine()) }
+        }
         is Command.ReadNum -> make(BlockKind.READ, c.name, c.x, c.y, c.w, c.h)
     }
 

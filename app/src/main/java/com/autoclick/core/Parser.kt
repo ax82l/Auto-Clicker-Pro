@@ -132,6 +132,20 @@ object Parser {
         override val body = mutableListOf<Command>()
     }
 
+    private class TraceFrame(
+        line: Int,
+        val speed: Int,
+        val maxX: Int,
+        val maxY: Int,
+        val width: Int,
+        val height: Int,
+        val rotation: Int
+    ) : Frame(line) {
+        val events = ArrayList<TraceEvent>()
+        var down = 0 // bit mask of fingers that are down
+        var full = false
+    }
+
     private class PathFrame(line: Int, val ms: Num) : Frame(line) {
         val points = mutableListOf<NumPoint>()
     }
@@ -149,6 +163,7 @@ object Parser {
                 if (t.isEmpty()) return@forEachIndexed
                 when (val top = stack.last()) {
                     is PathFrame -> pathLine(top, t, n)
+                    is TraceFrame -> traceLine(top, t, n)
                     is Block -> commandLine(top, t, n)
                 }
             }
@@ -629,6 +644,22 @@ object Parser {
                     emit(parent, Command.Include(n, name))
                 }
 
+                "trace" -> {
+                    val v = listOf(2, 4, 5, 7, 8, 9).map { t.getOrNull(it)?.toIntOrNull() }
+                    if (t.size != 10 || t[1] != "speed" || t[3] != "panel" || t[6] != "screen" ||
+                        v.any { it == null }
+                    ) {
+                        err(n, "usage: trace speed N panel maxX maxY screen width height rotation")
+                        return
+                    }
+                    val a = v.map { it!! }
+                    if (a[0] !in 1..1000) err(n, "speed must be from 1 to 1000")
+                    if (a[1] <= 0 || a[2] <= 0 || a[3] <= 1 || a[4] <= 1 || a[5] !in 0..3) {
+                        err(n, "invalid panel or screen size")
+                    }
+                    stack.add(TraceFrame(n, a[0], a[1], a[2], a[3], a[4], a[5]))
+                }
+
                 "path" -> numArgs(t, 1, n, "path ms")?.let {
                     if (positive(it[0], n)) stack.add(PathFrame(n, it[0]))
                 }
@@ -684,6 +715,55 @@ object Parser {
 
                 else -> err(n, "unknown command '${t[0]}'")
             }
+        }
+
+        // ---------- inside "trace ... end" ----------
+
+        fun traceLine(f: TraceFrame, t: List<String>, n: Int) {
+            if (t[0].lowercase() == "end") {
+                pop()
+                if (f.events.isEmpty()) err(f.line, "trace is empty")
+                else if (f.down != 0) err(f.line, "trace ends with a finger still down")
+                else emit(
+                    stack.last() as Block,
+                    Command.Replay(f.line, f.speed, Trace(f.maxX, f.maxY, f.width, f.height, f.rotation, f.events))
+                )
+                return
+            }
+            if (f.events.size >= Trace.MAX_EVENTS) {
+                if (!f.full) err(n, "a trace can hold at most ${Trace.MAX_EVENTS} events")
+                f.full = true
+                return
+            }
+            val time = t[0].toLongOrNull()
+            if (time == null || time < (f.events.lastOrNull()?.tUs ?: 0L) || time > 86_400_000_000L) {
+                err(n, "bad trace time (microseconds, never going back)")
+                return
+            }
+            if (t.size == 3 && t[1] == "R") {
+                val r = t[2].toIntOrNull()
+                if (r == null || r !in 0..3) err(n, "rotation is 0 to 3")
+                else f.events.add(TraceEvent(time, 0, 'R', r, 0))
+                return
+            }
+            val finger = t.getOrNull(1)?.toIntOrNull()
+            val kind = t.getOrNull(2)?.singleOrNull()
+            val x = t.getOrNull(3)?.toIntOrNull()
+            val y = t.getOrNull(4)?.toIntOrNull()
+            if (t.size != 5 || finger == null || finger !in 0..31 || kind == null || kind !in "DMU" ||
+                x == null || x !in 0..f.maxX || y == null || y !in 0..f.maxY
+            ) {
+                err(n, "a trace line must be: time finger D|M|U x y")
+                return
+            }
+            val bit = 1 shl finger
+            if ((kind == 'D') == (f.down and bit != 0)) {
+                err(n, "finger $finger: '$kind' is out of order")
+                return
+            }
+            if (kind == 'D') f.down = f.down or bit
+            if (kind == 'U') f.down = f.down and bit.inv()
+            f.events.add(TraceEvent(time, finger, kind, x, y))
         }
 
         // ---------- inside "path ... end" ----------
