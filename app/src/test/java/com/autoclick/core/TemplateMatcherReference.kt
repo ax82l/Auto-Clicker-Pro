@@ -6,7 +6,7 @@ import kotlin.math.min
 /** The unoptimized matcher, kept to prove that the fast one gives identical results. */
 object TemplateMatcherReference {
     private const val CANDIDATES = 8
-    private const val COARSE_MARGIN = 12.0
+    private const val COARSE_MARGIN = 40.0
 
     fun find(screen: Frame, tpl: Frame, minPercent: Int, area: IntArray?): Pair<Int, Int>? {
         val r = clampArea(screen, area) ?: return null
@@ -38,52 +38,35 @@ object TemplateMatcherReference {
             }
         } else {
             val rs = downscale(region, f)
+            val ts = downscale(tpl, f)
+            if (ts.width > rs.width || ts.height > rs.height) return null
 
-            // coarse search with [ts], whose top-left pixel is at (px, py) inside the template
-            fun search(ts: Frame, px: Int, py: Int) {
-                if (ts.width > rs.width || ts.height > rs.height) return
-                val candX = IntArray(CANDIDATES)
-                val candY = IntArray(CANDIDATES)
-                val candM = DoubleArray(CANDIDATES) { Double.MAX_VALUE }
-                var limit = maxMad + COARSE_MARGIN
-                for (v in 0..rs.height - ts.height) {
-                    for (u in 0..rs.width - ts.width) {
-                        val m = mad(rs, ts, u, v, limit)
-                        if (m > limit) continue
-                        var k = CANDIDATES - 1
-                        if (m >= candM[k]) continue
-                        while (k > 0 && candM[k - 1] > m) {
-                            candM[k] = candM[k - 1]
-                            candX[k] = candX[k - 1]
-                            candY[k] = candY[k - 1]
-                            k--
-                        }
-                        candM[k] = m
-                        candX[k] = u
-                        candY[k] = v
-                        limit = min(limit, candM[CANDIDATES - 1]) // tighten once the list is full
+            val candX = IntArray(CANDIDATES)
+            val candY = IntArray(CANDIDATES)
+            val candM = DoubleArray(CANDIDATES) { Double.MAX_VALUE }
+            var limit = maxMad + COARSE_MARGIN
+            for (v in 0..rs.height - ts.height) {
+                for (u in 0..rs.width - ts.width) {
+                    val m = mad(rs, ts, u, v, limit)
+                    if (m > limit) continue
+                    var k = CANDIDATES - 1
+                    if (m >= candM[k]) continue
+                    while (k > 0 && candM[k - 1] > m) {
+                        candM[k] = candM[k - 1]
+                        candX[k] = candX[k - 1]
+                        candY[k] = candY[k - 1]
+                        k--
                     }
-                }
-                for (k in 0 until CANDIDATES) {
-                    if (candM[k] == Double.MAX_VALUE) break
-                    for (dy in -f..f) {
-                        for (dx in -f..f) consider(candX[k] * f - px + dx, candY[k] * f - py + dy)
-                    }
+                    candM[k] = m
+                    candX[k] = u
+                    candY[k] = v
+                    limit = min(limit, candM[CANDIDATES - 1]) // tighten once the list is full
                 }
             }
-
-            search(downscale(tpl, f), 0, 0)
-
-            // Nothing found: the target may sit between the shrunken grid's cells, which blurs
-            // sharp edges differently. Retry with the template shrunk from shifted origins.
-            if (bestX < 0) {
-                val step = maxOf(1, f / 3)
-                for (py in 0 until f step step) {
-                    for (px in 0 until f step step) {
-                        if ((px == 0 && py == 0) || bestMad == 0.0) continue
-                        val part = crop(tpl, px, py, tpl.width - px, tpl.height - py)
-                        search(downscale(part, f), px, py)
-                    }
+            for (k in 0 until CANDIDATES) {
+                if (candM[k] == Double.MAX_VALUE) break
+                for (dy in -f..f) {
+                    for (dx in -f..f) consider(candX[k] * f + dx, candY[k] * f + dy)
                 }
             }
         }
