@@ -33,7 +33,7 @@ object RecordController {
 
     /** Returns an error message, or null when recording has started. */
     @Synchronized
-    fun start(ctx: Context): String? {
+    fun start(ctx: Context, panel: () -> Rect?, tap: Pair<Int, Int>?): String? {
         if (recording) return "Already recording"
         if (ScriptRunner.running) return "Stop the script first"
         return try {
@@ -45,6 +45,13 @@ object RecordController {
             val app = ctx.applicationContext
             val is64 = KernelAbi.is64Bit(android.os.Process.is64Bit())
             val rec = TouchRecorder(dev, ScreenUtil.info(app), is64)
+            rec.startsOnPanel = { x, y -> panel()?.contains(x, y) == true }
+            tap?.let { rec.seed(it.first, it.second) }
+            val period = Vsync.periodUs(app)
+            android.view.Choreographer.getInstance().postFrameCallback { ns ->
+                val toEventClock = System.currentTimeMillis() * 1000 - System.nanoTime() / 1000
+                synchronized(rec) { rec.vsync = (ns / 1000 + toEventClock) to period }
+            }
             // the shell prints its pid and becomes `cat`, so exactly that process can be killed
             val p = ProcessBuilder("su", "-c", "echo $$; exec cat ${dev.path}").start()
             val input = p.inputStream

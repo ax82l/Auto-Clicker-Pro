@@ -207,6 +207,8 @@ object ScriptRunner {
         if (!compat) {
             val raw = RawTouchInjector.open(KernelAbi.is64Bit(android.os.Process.is64Bit())) { ScreenUtil.info(ctx) }
             if (raw != null) {
+                raw.directPlayer = TracePlayer.create(ctx)
+                raw.beforeReplay = { t -> OverlayService.active?.clearFor(t.strokes(100).map { it.points.first() }) }
                 log("Touch: raw events (${raw.device.path})")
                 return raw
             }

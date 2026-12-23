@@ -12,6 +12,8 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
@@ -44,7 +46,6 @@ class OverlayService : Service() {
     private var shotBtn: View? = null
     private var gearBtn: View? = null
     private var panelParams: WindowManager.LayoutParams? = null
-    private var recordStartRect: Rect? = null
     private var strip: TextView? = null
     private val ui = Handler(Looper.getMainLooper())
 
@@ -68,6 +69,7 @@ class OverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        active = this
         running = true
         startAsForeground()
         if (!Settings.canDrawOverlays(this)) {
@@ -81,6 +83,7 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        active = null
         super.onDestroy()
         running = false
         if (RecordController.recording) RecordController.stop(applicationContext, emptyList())
@@ -188,6 +191,10 @@ class OverlayService : Service() {
 
         play.setOnClickListener { togglePlay() }
         rec.setOnClickListener { toggleRecord() }
+        rec.setOnTouchListener { _, e ->
+            recordTap = e.rawX.toInt() to e.rawY.toInt()
+            false
+        }
         shot.setOnClickListener { captureTemplate() }
 
         gear.setOnClickListener {
@@ -259,6 +266,34 @@ class OverlayService : Service() {
         }
     }
 
+    private var recordTap: Pair<Int, Int>? = null
+
+    /** Moves the panel away from the places where a replay puts fingers down. */
+    suspend fun clearFor(points: List<com.autoclick.core.Point>) = suspendCoroutine<Unit> { cont ->
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        main.post {
+            val col = panel
+            val lp = panelParams
+            val r = panelRect()
+            fun hits(a: Rect) = points.any { a.contains(it.x.toInt(), it.y.toInt()) }
+            if (col != null && lp != null && r != null && hits(r)) {
+                val s = ScreenUtil.info(this)
+                val dx = r.left - lp.x
+                val dy = r.top - lp.y
+                val maxY = s.height - r.height()
+                val free = listOf(0, s.width - r.width())
+                    .flatMap { x -> listOf(0, maxY / 2, maxY).map { y -> x to y } }
+                    .firstOrNull { (x, y) -> !hits(Rect(x + dx, y + dy, x + dx + r.width(), y + dy + r.height())) }
+                if (free != null) {
+                    lp.x = free.first
+                    lp.y = free.second
+                    wm.updateViewLayout(col, lp)
+                }
+            }
+            main.postDelayed({ cont.resume(Unit) }, 150)
+        }
+    }
+
     private fun panelRect(): Rect? {
         val view = panel ?: return null
         val loc = IntArray(2)
@@ -304,16 +339,14 @@ class OverlayService : Service() {
 
     private fun toggleRecord() {
         if (RecordController.recording) {
-            // touches on the panel (where it was and where it is now) are not part of the recording
-            val name = RecordController.stop(applicationContext, listOfNotNull(recordStartRect, panelRect()))
+            val name = RecordController.stop(applicationContext, emptyList())
             if (name == null) {
                 Toast.makeText(this, "Nothing was recorded", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(this, "Saved as '$name'. Open the app to edit it.", Toast.LENGTH_LONG).show()
             }
         } else {
-            recordStartRect = panelRect()
-            val error = RecordController.start(applicationContext)
+            val error = RecordController.start(applicationContext, ::panelRect, recordTap)
             if (error != null) {
                 Toast.makeText(this, error, Toast.LENGTH_LONG).show()
             } else {
@@ -342,6 +375,7 @@ class OverlayService : Service() {
     }
 
     companion object {
+        @Volatile var active: OverlayService? = null
         private const val CHANNEL = "panel"
         private const val NOTIFICATION_ID = 1
 
