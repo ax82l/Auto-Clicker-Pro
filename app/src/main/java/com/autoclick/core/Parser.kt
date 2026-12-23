@@ -144,6 +144,7 @@ object Parser {
         val events = ArrayList<TraceEvent>()
         var down = 0 // bit mask of fingers that are down
         var full = false
+        var phaseUs = -1L
     }
 
     private class PathFrame(line: Int, val ms: Num) : Frame(line) {
@@ -646,7 +647,7 @@ object Parser {
 
                 "trace" -> {
                     val v = listOf(2, 4, 5, 7, 8, 9).map { t.getOrNull(it)?.toIntOrNull() }
-                    if (t.size != 10 || t[1] != "speed" || t[3] != "panel" || t[6] != "screen" ||
+                    if ((t.size != 10 && !(t.size == 12 && t[10] == "phase")) || t[1] != "speed" || t[3] != "panel" || t[6] != "screen" ||
                         v.any { it == null }
                     ) {
                         err(n, "usage: trace speed N panel maxX maxY screen width height rotation")
@@ -657,7 +658,7 @@ object Parser {
                     if (a[1] <= 0 || a[2] <= 0 || a[3] <= 1 || a[4] <= 1 || a[5] !in 0..3) {
                         err(n, "invalid panel or screen size")
                     }
-                    stack.add(TraceFrame(n, a[0], a[1], a[2], a[3], a[4], a[5]))
+                    stack.add(TraceFrame(n, a[0], a[1], a[2], a[3], a[4], a[5]).also { it.phaseUs = t.getOrNull(11)?.toLongOrNull() ?: -1 })
                 }
 
                 "path" -> numArgs(t, 1, n, "path ms")?.let {
@@ -726,7 +727,7 @@ object Parser {
                 else if (f.down != 0) err(f.line, "trace ends with a finger still down")
                 else emit(
                     stack.last() as Block,
-                    Command.Replay(f.line, f.speed, Trace(f.maxX, f.maxY, f.width, f.height, f.rotation, f.events))
+                    Command.Replay(f.line, f.speed, Trace(f.maxX, f.maxY, f.width, f.height, f.rotation, f.events, f.phaseUs))
                 )
                 return
             }

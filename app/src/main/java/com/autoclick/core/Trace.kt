@@ -15,11 +15,12 @@ data class Trace(
     val width: Int,
     val height: Int,
     val rotation: Int,
-    val events: List<TraceEvent>
+    val events: List<TraceEvent>,
+    val phaseUs: Long = -1 // first touch: time after a screen refresh; -1 = unknown
 ) {
     val durationUs: Long get() = events.lastOrNull()?.tUs ?: 0L
 
-    fun header() = "panel $maxX $maxY screen $width $height $rotation"
+    fun header() = "panel $maxX $maxY screen $width $height $rotation" + if (phaseUs >= 0) " phase $phaseUs" else ""
 
     /** One stroke per press, in screen pixels, for previews and dry runs. */
     fun strokes(speed: Int): List<TimedStroke> {
@@ -62,6 +63,11 @@ data class Trace(
 
 /** Events to write together [atNs] after the replay started; [downMask] = slots still down after it. */
 class PlayFrame(val atNs: Long, val events: List<Ev>, val downMask: Int)
+
+fun interface DirectPlayer {
+    /** Plays the frames and returns timing stats, or null if nothing was sent. */
+    suspend fun play(devicePath: String, frames: List<PlayFrame>, is64Bit: Boolean, phaseUs: Long): String?
+}
 
 object TracePlan {
     /** Turns a trace into evdev frames for [device]. [newId] hands out tracking ids. */

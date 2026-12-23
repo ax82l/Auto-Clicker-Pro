@@ -83,61 +83,60 @@ object TemplateMatcher {
             }
         } else {
             val rs = downscale(region, f)
+            val ts = smallTemplate(tpl, f)
+            if (ts.width > rs.width || ts.height > rs.height) return null
 
-            // coarse search with [ts], whose top-left pixel is at (px, py) inside the template
-            fun search(ts: Frame, px: Int, py: Int) {
-                if (ts.width > rs.width || ts.height > rs.height) return
-                val candX = IntArray(CANDIDATES)
-                val candY = IntArray(CANDIDATES)
-                val candM = DoubleArray(CANDIDATES) { Double.MAX_VALUE }
-                var limit = maxMad + COARSE_MARGIN
-                for (v in 0..rs.height - ts.height) {
-                    check()
-                    for (u in 0..rs.width - ts.width) {
-                        val m = mad(rs, ts, u, v, limit)
-                        if (m > limit) continue
-                        var k = CANDIDATES - 1
-                        if (m >= candM[k]) continue
-                        while (k > 0 && candM[k - 1] > m) {
-                            candM[k] = candM[k - 1]
-                            candX[k] = candX[k - 1]
-                            candY[k] = candY[k - 1]
-                            k--
-                        }
-                        candM[k] = m
-                        candX[k] = u
-                        candY[k] = v
-                        limit = min(limit, candM[CANDIDATES - 1]) // tighten once the list is full
-                    }
-                }
-                for (k in 0 until CANDIDATES) {
-                    check()
-                    if (candM[k] == Double.MAX_VALUE) break
-                    for (dy in -f..f) {
-                        for (dx in -f..f) consider(candX[k] * f - px + dx, candY[k] * f - py + dy)
-                    }
+            // coarse search split into row bands, one per core
+            val rows = rs.height - ts.height + 1
+            val bands = min(cores, rows)
+            val jobs = (0 until bands).map { b ->
+                java.util.concurrent.Callable {
+                    coarse(rs, ts, rows * b / bands, rows * (b + 1) / bands, maxMad + COARSE_MARGIN, check)
                 }
             }
-
-            search(smallTemplate(tpl, f), 0, 0)
-
-            // Nothing found: the target may sit between the shrunken grid's cells, which blurs
-            // sharp edges differently. Retry with the template shrunk from shifted origins.
-            if (bestX < 0) {
-                val step = maxOf(1, f / 3)
-                for (py in 0 until f step step) {
-                    for (px in 0 until f step step) {
-                        if ((px == 0 && py == 0) || bestMad == 0.0) continue
-                        check()
-                        val part = crop(tpl, px, py, tpl.width - px, tpl.height - py)
-                        search(downscale(part, f), px, py)
-                    }
+            val parts = try {
+                pool.invokeAll(jobs).map { it.get() }
+            } catch (e: java.util.concurrent.ExecutionException) {
+                throw e.cause ?: e
+            }
+            // stable sort over bands in scan order: same result as a single-threaded search
+            val top = parts.flatten().sortedBy { it.m }.take(CANDIDATES)
+            for (c in top) {
+                check()
+                for (dy in -f..f) {
+                    for (dx in -f..f) consider(c.u * f + dx, c.v * f + dy)
                 }
             }
         }
 
         if (bestX < 0 || bestMad > maxMad) return null
         return Pair(ax + bestX + tpl.width / 2, ay + bestY + tpl.height / 2)
+    }
+
+    private class Hit(val m: Double, val u: Int, val v: Int)
+
+    private val cores = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
+    private val pool = java.util.concurrent.Executors.newFixedThreadPool(cores) { r ->
+        Thread(r, "matcher").apply { isDaemon = true }
+    }
+
+    /** Best CANDIDATES positions in rows [from, to), best first. */
+    private fun coarse(rs: Frame, ts: Frame, from: Int, to: Int, start: Double, check: () -> Unit): List<Hit> {
+        val best = ArrayList<Hit>(CANDIDATES + 1)
+        var limit = start
+        for (v in from until to) {
+            check()
+            for (u in 0..rs.width - ts.width) {
+                val m = mad(rs, ts, u, v, limit)
+                if (m > limit || (best.size == CANDIDATES && m >= best.last().m)) continue
+                var k = best.size
+                while (k > 0 && best[k - 1].m > m) k--
+                best.add(k, Hit(m, u, v))
+                if (best.size > CANDIDATES) best.removeAt(CANDIDATES)
+                if (best.size == CANDIDATES) limit = min(limit, best.last().m)
+            }
+        }
+        return best
     }
 
     /** Center of all matching pixels in the area, or null if there are none. */

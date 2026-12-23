@@ -24,6 +24,20 @@ class TouchRecorder(
         var upUs = 0L
         val events = ArrayList<Pair<Int, TraceEvent>>() // sequence number to event
         var lifted = false
+        var onPanel = false // decided when the finger goes down
+    }
+
+    /** Asked at each finger-down (screen pixels): true if it landed on our floating panel. */
+    var startsOnPanel: ((Int, Int) -> Boolean)? = null
+
+    /** Screen refresh reference time and period in µs, on the clock of the touch events. */
+    var vsync: Pair<Long, Long>? = null
+
+    /** The kernel omits unchanged values: start from where the Record button was tapped. */
+    fun seed(x: Int, y: Int) {
+        val (rx, ry) = Evdev.toRaw(x.toFloat(), y.toFloat(), screen, device)
+        curX[0] = rx
+        curY[0] = ry
     }
 
     private var screen = screen
@@ -155,6 +169,8 @@ class TouchRecorder(
                 val prev = p.events.lastOrNull()?.second
                 if (prev == null) {
                     p.downUs = us
+                    val (sx, sy) = Evdev.fromRaw(x, y, p.screen, device)
+                    p.onPanel = startsOnPanel?.invoke(sx, sy) == true
                     p.events.add(seq++ to TraceEvent(us, p.finger, 'D', x, y))
                 } else if (!p.lifted && (prev.rx != x || prev.ry != y)) {
                     p.events.add(seq++ to TraceEvent(us, p.finger, 'M', x, y))
@@ -180,7 +196,7 @@ class TouchRecorder(
         return done.filter { p ->
             val d = p.events.first().second
             val (x, y) = Evdev.fromRaw(d.rx, d.ry, p.screen, device)
-            ignore == null || !ignore(x, y)
+            !p.onPanel && (ignore == null || !ignore(x, y))
         }.sortedBy { it.downUs }
     }
 
@@ -200,7 +216,8 @@ class TouchRecorder(
             val i = events.indexOfFirst { it.tUs > at }
             events.add(i, TraceEvent(at, 0, 'R', rotation, 0))
         }
-        return Trace(device.maxX, device.maxY, start.width, start.height, start.rotation, events)
+        val phase = vsync?.let { (ref, period) -> ((origin - ref) % period + period) % period } ?: -1L
+        return Trace(device.maxX, device.maxY, start.width, start.height, start.rotation, events, phase)
     }
 
     // ------------------------------------------------------------------
@@ -259,13 +276,13 @@ class TouchRecorder(
         val y1 = first.y.roundToInt()
         val reach = p.maxOf { hypot(it.x - first.x, it.y - first.y) }
 
-        if (reach <= 6f) {
+        if (reach <= 24f) { // finger jitter on a tap
             return listOf(if (inMulti) "hold $x1 $y1 $d" else "tap $x1 $y1 $d")
         }
-        if (reach >= 24f && isStraight(p)) {
+        if (isStraight(p)) {
             return listOf("swipe $x1 $y1 ${last.x.roundToInt()} ${last.y.roundToInt()} $d")
         }
-        var eps = if (reach < 24f) 1f else 10f
+        var eps = 10f
         var simple = simplify(p, eps)
         while (simple.size > 40) {
             eps *= 1.5f

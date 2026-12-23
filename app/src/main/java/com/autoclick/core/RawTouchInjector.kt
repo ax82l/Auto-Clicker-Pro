@@ -31,6 +31,11 @@ class RawTouchInjector private constructor(
     private val is64Bit: Boolean
 ) : TouchInjector {
 
+    /** Plays traces from inside a root process; null = write through the `cat` pipe. */
+    var directPlayer: DirectPlayer? = null
+
+    var beforeReplay: (suspend (Trace) -> Unit)? = null
+
     private val out: OutputStream = process.outputStream.buffered()
     private val lock = Mutex()
     private var nextId = 100
@@ -100,6 +105,11 @@ class RawTouchInjector private constructor(
     override suspend fun playTrace(trace: Trace, speed: Int): String = lock.withLock {
         val frames = TracePlan.frames(trace, speed, device) { newId() }
         val bytes = frames.map { Evdev.encode(it.events, is64Bit) } // nothing is built while timing
+        beforeReplay?.invoke(trace)
+        directPlayer?.play(device.path, frames, is64Bit, trace.phaseUs)?.let { stats ->
+            return@withLock if (screen().rotation != trace.rotation)
+                "$stats (warning: screen rotation differs from the recording)" else stats
+        }
         val late = LongArray(frames.size)
         val rotation = screen().rotation
         val thread = Executors.newSingleThreadExecutor { r ->
