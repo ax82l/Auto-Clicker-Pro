@@ -92,3 +92,8 @@ val generateIcons = tasks.register("generateIcons") {
 
 android.sourceSets.getByName("main").res.srcDir(iconOutput)
 tasks.named("preBuild") { dependsOn(generateIcons) }
+
+// print the assertion message of a failed test in the CI log
+tasks.withType<Test>().configureEach {
+    testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
+}
