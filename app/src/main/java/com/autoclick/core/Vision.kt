@@ -29,7 +29,7 @@ interface TextReader {
  */
 object TemplateMatcher {
     private const val CANDIDATES = 8
-    private const val COARSE_MARGIN = 12.0
+    private const val COARSE_MARGIN = 40.0
 
     fun find(
         screen: Frame,
